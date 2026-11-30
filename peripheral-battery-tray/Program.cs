@@ -765,6 +765,97 @@ namespace PeripheralBatteryTray
         }
     }
 
+    internal static class HyperXCloudIIISReader
+    {
+        private const ushort VendorId = 0x03F0;
+        private const ushort UsagePage = 0x01C0;
+        private const ushort Usage = 0x0001;
+        private const int OutputReportLength = 64;
+        private const byte ReportId = 0x0C;
+        private const byte BatteryCommand = 0x06;
+        private const int ReadTimeoutMs = 500;
+
+        public static BatteryReading Read()
+        {
+            List<HidInterfaceInfo> interfaces = NativeHid.EnumerateHidInterfaces(
+                VendorId, UsagePage, Usage, 0, OutputReportLength);
+            BatteryReading reading = null;
+            foreach (HidInterfaceInfo iface in interfaces)
+            {
+                if ((iface.ProductId != 0x02CC && iface.ProductId != 0x06BE) ||
+                    iface.InputReportLength < 7)
+                {
+                    continue;
+                }
+
+                int percent = QueryBattery(iface);
+                reading = new BatteryReading
+                {
+                    Id = "hyperx-cloud-iii-s",
+                    Name = "HyperX Cloud III S Wireless",
+                    Kind = DeviceKind.Headset,
+                    State = percent >= 0 ? DeviceState.Online : DeviceState.Offline,
+                    Percent = percent,
+                    Details = percent >= 0 ? "USB 2.4 GHz" : "Sem leitura de bateria"
+                };
+                if (percent >= 0)
+                {
+                    break;
+                }
+            }
+
+            return reading;
+        }
+
+        private static int QueryBattery(HidInterfaceInfo iface)
+        {
+            const uint share = NativeHid.FILE_SHARE_READ | NativeHid.FILE_SHARE_WRITE;
+            using (SafeFileHandle writer = NativeHid.CreateFile(iface.Path, NativeHid.GENERIC_WRITE,
+                share, IntPtr.Zero, NativeHid.OPEN_EXISTING, 0, IntPtr.Zero))
+            using (SafeFileHandle reader = NativeHid.CreateFile(iface.Path, NativeHid.GENERIC_READ,
+                share, IntPtr.Zero, NativeHid.OPEN_EXISTING, NativeHid.FILE_FLAG_OVERLAPPED, IntPtr.Zero))
+            {
+                if (writer.IsInvalid || reader.IsInvalid)
+                {
+                    return -1;
+                }
+
+                // Read-only battery command documented in HeadsetControl issue #486.
+                byte[] request = new byte[OutputReportLength];
+                request[0] = ReportId;
+                request[1] = 0x02;
+                request[2] = 0x03;
+                request[3] = 0x01;
+                request[5] = BatteryCommand;
+                uint written;
+                if (!NativeHid.WriteFile(writer, request, OutputReportLength, out written, IntPtr.Zero) ||
+                    written != OutputReportLength)
+                {
+                    return -1;
+                }
+
+                Stopwatch elapsed = Stopwatch.StartNew();
+                int remaining = ReadTimeoutMs;
+                while (remaining > 0)
+                {
+                    byte[] reply = NativeHid.ReadWithTimeout(reader, iface.InputReportLength, remaining);
+                    if (reply == null)
+                    {
+                        break;
+                    }
+                    if (reply[0] == ReportId && reply[5] == BatteryCommand)
+                    {
+                        return reply[6] <= 100 ? reply[6] : -1;
+                    }
+
+                    remaining = ReadTimeoutMs - (int)elapsed.ElapsedMilliseconds;
+                }
+            }
+
+            return -1;
+        }
+    }
+
     internal static class BluetoothBatteryReader
     {
         private static readonly NativeHid.DEVPROPKEY DEVPKEY_Bluetooth_Battery = new NativeHid.DEVPROPKEY
@@ -1139,6 +1230,12 @@ namespace PeripheralBatteryTray
             if (headset != null)
             {
                 list.Add(headset);
+            }
+
+            BatteryReading hyperX = HyperXCloudIIISReader.Read();
+            if (hyperX != null)
+            {
+                list.Add(hyperX);
             }
 
             List<BatteryReading> bt = BluetoothBatteryReader.ReadAll();

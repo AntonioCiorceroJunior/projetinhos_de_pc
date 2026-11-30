@@ -35,11 +35,15 @@ Todos os utilitários seguem quatro princípios:
 | :--- | :--- | :--- | :--- |
 | **ATK DPI & Polling Rate Quick Switch** | [`atk-dpi-quick-switch/`](./atk-dpi-quick-switch/README.md) | Troca instantânea de DPI (800 / 1600 / 3200) e Polling Rate (1K ↔ 8K) via atalhos globais com OSD flutuante e redução automática para 1000 Hz no LoL para evitar travamentos no motor do jogo. | C# (.NET 4.x), Win32 HID (`hid.dll` / `setupapi.dll`), `RegisterHotKey` + `Raw Input`, WinForms + GDI+, PowerShell |
 | **Rose & LTK AutoSync** | [`rose-ltk-autosync/`](./rose-ltk-autosync/README.md) | Garante que Rose, LTK Manager, Pengu Loader e Porofessor/Overwolf não fiquem abertos fora do LoL; ao abrir o cliente, abre o Porofessor e pergunta se você quer ativar Rose/LTK naquela sessão. | PowerShell, VBScript (`WScript.Shell`), Windows Task Scheduler, Registro (IFEO), WMI/CIM |
-| **Peripheral Battery Tray** | [`peripheral-battery-tray/`](./peripheral-battery-tray/README.md) | Mostra a bateria em tempo real com **1 ícone separado por periférico** na bandeja oculta (`^`) do Windows (ATK X1 Ultimate 2.0, Corsair HS80 RGB e Bluetooth automático). | C# (.NET 4.x), Win32 HID Overlapped I/O, protocolo Corsair Bragi, SetupAPI Bluetooth (`DEVPKEY_Bluetooth_Battery`), WinForms + GDI+ |
+| **Peripheral Battery Tray** | [`peripheral-battery-tray/`](./peripheral-battery-tray/README.md) | Mostra a bateria em tempo real com **1 ícone separado por periférico** na bandeja do Windows (ATK X1 Ultimate 2.0, Corsair HS80 RGB, HyperX Cloud III S Wireless e Bluetooth automático). | C# (.NET 4.x), Win32 HID Overlapped I/O, protocolo Corsair Bragi, SetupAPI Bluetooth (`DEVPKEY_Bluetooth_Battery`), WinForms + GDI+ |
 | **Phone Audio Bridge** | [`phone-audio-bridge/`](./phone-audio-bridge/README.md) | Transforma o celular Android em receptor de áudio **100% nativo via Cabo USB (ADB)** para usar fone Bluetooth no PC sem adaptador Bluetooth nem navegador: captura WASAPI Event-Driven (`10 ms` + keepalive em silêncio), abre pop-up automático ao plugar o cabo, implanta sozinho o mini-APK C++ **AAudio** (`localabstract` Unix socket, zero TCP/Nagle) e traz controle adaptativo de latência (`10 → 1 ms` silencioso ou auto-estabilização sob demanda). | C# (.NET 4.x), WASAPI Loopback (`avrt.dll` Pro Audio), `adb forward localabstract`, Android NDK C++17 (`libaaudio`), JNI, `ForegroundService` (`mediaPlayback`) |
 | **CS2 Treino & Binds** | [`cs2-treino-binds/`](./cs2-treino-binds/README.md) | Arquivos `.cfg` prontos para treino no Counter-Strike 2: modo treino livre de granadas/spray com binds (`V`, `I`, `K`, `O`, `P`), modo vs 10 bots difíceis (`treino2`), `autoexec.cfg` e instalador automático. | Source 2 CFG (`treino.cfg`, `treino2.cfg`, `autoexec.cfg`), PowerShell |
 
 ---
+
+## Presets de áudio
+
+Os perfis **Vozes mais claras** e **Grave reforçado - Música** para o HyperX Cloud III S Wireless estão em [`hyperx-cloud-iii-s-eq/`](./hyperx-cloud-iii-s-eq/README.md).
 
 ## Tecnologias utilizadas no repositório
 

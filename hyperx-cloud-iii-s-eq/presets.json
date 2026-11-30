@@ -1,0 +1,14 @@
+{
+  "device": "HyperX Cloud III S Wireless",
+  "frequenciesHz": [32, 63, 125, 250, 500, 1000, 2000, 4000, 8000, 20000],
+  "presets": [
+    {
+      "name": "Vozes mais claras",
+      "gainsDb": [0, 2, 0, -2, -1, 0, 2, 2, 0, 0]
+    },
+    {
+      "name": "Grave reforcado - Musica",
+      "gainsDb": [4, 5, 2, -2, -1, 0, 2, 2, 0, 0]
+    }
+  ]
+}

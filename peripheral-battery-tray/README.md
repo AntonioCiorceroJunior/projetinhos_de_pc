@@ -9,6 +9,7 @@ Utilitário nativo e super leve para Windows que cria **1 ícone separado por pe
 * **1 ícone independente por dispositivo (aparece somente quando conectado/ligado por padrão):**
   - **Mouse ATK X1 Ultimate 2.0** (`VID 0x373B` — cabo USB e dongle 8K sem fio)
   - **Headset Corsair HS80 RGB Wireless** (`VID 0x1B1C` — dongle sem fio `0x0A6B` e cabo USB `0x0A69`)
+  - **Headset HyperX Cloud III S Wireless** (receptor USB 2.4 GHz `03F0:02CC` ou `03F0:06BE`, porcentagem de bateria)
   - **Qualquer periférico Bluetooth compatível** conectado ao Windows (detecção automática)
 * **Fixação automática na barra de tarefas (Windows 11):** Por padrão, o app promove automaticamente seus próprios ícones (`IsPromoted = 1` em `NotifyIconSettings`) para que fiquem visíveis ao lado do `^` sem precisar configurar manualmente — mesmo quando um novo aparelho é ligado depois.
 * **Ícone dinâmico em 32×32 px (GDI+):** Exibe o número da bateria em destaque, um mini símbolo identificando o tipo (mouse / headset / Bluetooth), barra proporcional e cores por nível:
@@ -31,6 +32,7 @@ Utilitário nativo e super leve para Windows que cria **1 ícone separado por pe
 | :--- | :--- | :--- |
 | **ATK X1 Ultimate 2.0** | USB HID `0x373B`, `FF02:0002` (17 bytes) | Envia pacote `[0x08, 0x04, ..., 0x49]`, valida checksum (`soma & 0xFF == 0x55`), lê % (`byte 6`), estado de carregamento (`byte 7`) e voltagem em mV (`bytes 8–9`). Faz suavização de 2 falhas consecutivas para evitar pisca-pisca quando o mouse entra em repouso (`Zz`). |
 | **Corsair HS80 RGB** | Corsair **Bragi** via `0x1B1C`, `FF42:0001` (64 bytes) | Consulta primeiro a propriedade `0x36` no dongle (`0x08`) para saber se o fone está ligado; se ativo, lê bateria em décimos de % (`0x0F` no alvo `0x09`) e status de carga (`0x10`). Abre handles compartilhados (`FILE_SHARE_READ \| WRITE`) e fecha imediatamente após cada leitura para coexistir com o `iCUE.exe`. |
+| **HyperX Cloud III S Wireless** | USB HID `03F0:02CC` / `03F0:06BE`, `01C0:0001` | Consulta somente a porcentagem pelo receptor 2.4 GHz. O ícone aparece quando chega uma leitura válida. [Protocolo HID documentado no HeadsetControl](https://github.com/Sapd/HeadsetControl/issues/486) |
 | **Bluetooth automático** | Windows SetupAPI (`setupapi.dll`) | Varre dispositivos presentes consultando `DEVPKEY_Bluetooth_Battery` (`{104EA319-6EE2-4701-BD47-8DDBF425BBE5}, 2`) e remove duplicados pelo `DEVPKEY_Device_ContainerId`. |
 | **I/O Assíncrono Seguro** | `ReadFile` Overlapped + `CancelIoEx` | Leituras usam `FILE_FLAG_OVERLAPPED` com timeout curto e buffer fixado (`GCHandle.Alloc`) para que nenhum dispositivo dormente trave o app ou a bandeja. |
 
