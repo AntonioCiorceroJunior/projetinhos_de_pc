@@ -1,0 +1,1003 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChatGPT Performance Lab — Calibrated Synthetic Workload</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --sidebar-bg: #141720;
+      --surface: #1a1f2c;
+      --surface-2: #222939;
+      --border: rgba(255, 255, 255, 0.09);
+      --text: #e7ebf3;
+      --muted: #98a2b3;
+      --accent: #10a37f;
+      --code-bg: #0b0e14;
+      --puik-portal-zoom: 1;
+      --bench-zoom-tick: 0;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 14px;
+      line-height: 1.5;
+      overflow: hidden;
+    }
+
+    /* Ambient blurred orb (matches heavy GPU composite / blur layers) */
+    .ambient-orb {
+      position: fixed;
+      top: -120px;
+      right: 12%;
+      width: 480px;
+      height: 480px;
+      border-radius: 50%;
+      background: radial-gradient(circle, rgba(16, 163, 127, 0.22), rgba(59, 130, 246, 0.08) 60%, transparent 72%);
+      filter: blur(42px);
+      pointer-events: none;
+      z-index: 0;
+      animation: orbFloat 6s ease-in-out infinite alternate;
+    }
+
+    @keyframes orbFloat {
+      0% { transform: translate3d(0, 0, 0) scale(1); opacity: 0.75; }
+      100% { transform: translate3d(-24px, 18px, 0) scale(1.08); opacity: 1; }
+    }
+
+    @keyframes pulseDot {
+      0%, 100% { transform: scale(1); opacity: 0.55; }
+      50% { transform: scale(1.35); opacity: 1; }
+    }
+
+    @keyframes shimmerSweep {
+      0% { background-position: -200% 0; }
+      100% { background-position: 200% 0; }
+    }
+
+    .app-shell {
+      position: relative;
+      z-index: 1;
+      display: grid;
+      grid-template-columns: 280px 1fr;
+      height: 100vh;
+      width: 100vw;
+    }
+
+    .sidebar {
+      background: var(--sidebar-bg);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+
+    .sidebar-header {
+      padding: 12px 14px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      backdrop-filter: blur(12px);
+      background: rgba(20, 23, 32, 0.78);
+    }
+
+    .sidebar-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+    }
+
+    .sidebar-item {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      margin-bottom: 3px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      background: rgba(255, 255, 255, 0.015);
+      color: inherit;
+      text-decoration: none;
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .sidebar-item.active {
+      background: var(--surface-2);
+      border-color: rgba(16, 163, 127, 0.45);
+    }
+
+    .sidebar-item-title {
+      flex: 1;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-size: 12.5px;
+    }
+
+    .sidebar-item-meta {
+      font-size: 10.5px;
+      color: var(--muted);
+    }
+
+    .main-col {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+      position: relative;
+    }
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 20px;
+      border-bottom: 1px solid var(--border);
+      backdrop-filter: blur(16px);
+      background: rgba(15, 17, 23, 0.72);
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+    }
+
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 12px;
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      animation: pulseDot 900ms ease-in-out infinite;
+    }
+
+    .scroll-container {
+      flex: 1;
+      overflow-y: auto;
+      scroll-behavior: smooth;
+      padding: 20px 28px 140px;
+      min-height: 0;
+    }
+
+    .thread-inner {
+      max-width: 860px;
+      margin: 0 auto;
+    }
+
+    .turn-card {
+      margin-bottom: 18px;
+      padding: 14px 18px;
+      border-radius: 12px;
+      border: 1px solid var(--border);
+      background: var(--surface);
+      box-shadow: 0 2px 12px rgba(0, 0, 0, 0.18);
+    }
+
+    .turn-card.user {
+      background: var(--surface-2);
+    }
+
+    .turn-card.streaming {
+      border-color: rgba(16, 163, 127, 0.55);
+    }
+
+    .turn-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 8px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .turn-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .shimmer-bar {
+      height: 4px;
+      border-radius: 999px;
+      margin-bottom: 10px;
+      background: linear-gradient(90deg, rgba(16,163,127,0.12), rgba(16,163,127,0.75), rgba(59,130,246,0.4), rgba(16,163,127,0.12));
+      background-size: 200% 100%;
+      animation: shimmerSweep 1.4s linear infinite;
+    }
+
+    .turn-body p {
+      margin: 0 0 8px;
+    }
+
+    .turn-body table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 10px 0;
+      font-size: 12px;
+    }
+
+    .turn-body th, .turn-body td {
+      border: 1px solid var(--border);
+      padding: 4px 8px;
+      text-align: left;
+    }
+
+    .code-block {
+      background: var(--code-bg);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      margin: 10px 0;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      overflow-x: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .tok-kw { color: #c792ea; }
+    .tok-fn { color: #82aaff; }
+    .tok-str { color: #c3e88d; }
+    .tok-num { color: #f78c6c; }
+    .tok-com { color: #676e95; font-style: italic; }
+    .tok-op { color: #89ddff; }
+    .tok-id { color: #eeffff; }
+
+    .turn-actions {
+      display: flex;
+      gap: 6px;
+      margin-top: 8px;
+      padding-top: 8px;
+      border-top: 1px solid var(--border);
+    }
+
+    .action-btn {
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--muted);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 11px;
+    }
+
+    .composer-dock {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: 0;
+      padding: 14px 28px 18px;
+      pointer-events: none;
+    }
+
+    .composer-box {
+      max-width: 860px;
+      margin: 0 auto;
+      padding: 10px 14px;
+      border-radius: 16px;
+      border: 1px solid rgba(255, 255, 255, 0.14);
+      backdrop-filter: blur(18px);
+      background: rgba(26, 31, 44, 0.78);
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+      pointer-events: auto;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+
+    .composer-editor {
+      flex: 1;
+      min-height: 24px;
+      max-height: 80px;
+      outline: none;
+      color: var(--text);
+      font-size: 13.5px;
+      white-space: pre-wrap;
+    }
+
+    .portal-root {
+      position: fixed;
+      inset: 0;
+      pointer-events: none;
+      zoom: var(--puik-portal-zoom, 1);
+    }
+
+    /* CSS Containment / Extension Mode (?loadExtension=1) */
+    body.perf-ext-contain .ambient-orb {
+      display: none !important;
+      animation: none !important;
+    }
+
+    body.perf-ext-contain .topbar,
+    body.perf-ext-contain .sidebar-header,
+    body.perf-ext-contain .composer-box {
+      backdrop-filter: none !important;
+      background: rgba(20, 24, 34, 0.96) !important;
+    }
+
+    body.perf-ext-contain .shimmer-bar,
+    body.perf-ext-contain .pulse-dot {
+      animation: none !important;
+    }
+
+    body.perf-ext-contain .sidebar-item {
+      content-visibility: auto;
+      contain-intrinsic-size: auto 34px;
+      contain: layout style paint;
+      transition: none !important;
+    }
+
+    body.perf-ext-contain .turn-card:not(.streaming) {
+      content-visibility: auto;
+      contain-intrinsic-size: auto 320px;
+      contain: layout style paint;
+      box-shadow: none !important;
+    }
+
+    body.perf-ext-contain .turn-card.streaming {
+      contain: layout style;
+    }
+  </style>
+</head>
+<body data-bench-zoom="1">
+  <div class="ambient-orb" aria-hidden="true"></div>
+
+  <div class="app-shell" id="app-shell">
+    <nav class="sidebar" id="sidebar" aria-label="Chat history">
+      <div class="sidebar-header">
+        <strong>History (250)</strong>
+        <span id="node-counter" class="sidebar-item-meta">0 nodes</span>
+      </div>
+      <div class="sidebar-list" id="sidebar-list"></div>
+    </nav>
+
+    <main class="main-col" id="main-col">
+      <header class="topbar" id="topbar">
+        <div>
+          <strong>Synthetic Trace Workload</strong>
+          <span id="mode-label" class="sidebar-item-meta" style="margin-left:8px;">mode=baseline</span>
+        </div>
+        <div class="status-pill">
+          <span class="pulse-dot"></span>
+          <span id="stream-status">Initializing...</span>
+        </div>
+      </header>
+
+      <div class="scroll-container bench-scroll" id="scroll-container" data-scroll-root="1">
+        <div class="thread-inner" id="thread-inner"></div>
+      </div>
+
+      <div class="composer-dock">
+        <div class="composer-box" id="composer-box">
+          <div class="composer-editor" id="composer-editor" contenteditable="true" spellcheck="false">Follow-up draft prompt buffer</div>
+          <span id="chunk-counter" class="sidebar-item-meta">0 / 20</span>
+        </div>
+      </div>
+    </main>
+  </div>
+
+  <div class="portal-root" id="portal-root"></div>
+
+  <script>
+    (function () {
+      const params = new URLSearchParams(location.search);
+      // Only enable legacy JS-simulation shortcuts if explicitly requested via ?legacyJsSim=1.
+      // When testing the real MV3 CSS/HUD extension, loadExtension MUST remain false in JS so
+      // baseline and extension runs execute 100% identical JS workloads (no cheating).
+      const loadExtension = params.get('legacyJsSim') === '1';
+      const modeParam = params.get('mode') || (loadExtension ? 'legacy-js-sim' : 'baseline');
+      const totalChunks = Math.max(1, parseInt(params.get('chunks') || '20', 10));
+      const cadenceMs = Math.max(50, parseInt(params.get('cadenceMs') || '950', 10));
+      const chunkBytes = Math.max(1024, parseInt(params.get('chunkBytes') || '18432', 10));
+      const autoStart = params.get('autostart') !== '0';
+
+      if (loadExtension) {
+        document.body.classList.add('perf-ext-contain');
+        window.__BENCH_EXT_ACTIVE = true;
+      } else {
+        window.__BENCH_EXT_ACTIVE = false;
+      }
+
+      document.getElementById('mode-label').textContent =
+        `mode=${modeParam} legacyJsSim=${loadExtension ? 1 : 0}`;
+
+      const sidebarList = document.getElementById('sidebar-list');
+      const threadInner = document.getElementById('thread-inner');
+      const scrollContainer = document.getElementById('scroll-container');
+      const portalRoot = document.getElementById('portal-root');
+      const composerEditor = document.getElementById('composer-editor');
+      const streamStatus = document.getElementById('stream-status');
+      const chunkCounter = document.getElementById('chunk-counter');
+      const nodeCounter = document.getElementById('node-counter');
+
+      // Reusable entity decoder element (mirrors 399565.js cxUs pattern)
+      const entityScratch = document.createElement('i');
+      function decodeHtmlEntity(name) {
+        const s = '&' + name + ';';
+        entityScratch.innerHTML = s;
+        const out = entityScratch.textContent;
+        return out !== s ? out : s;
+      }
+
+      // Deterministic ~20,000 DOM nodes construction:
+      // 1) 250 sidebar items (~12 nodes each = ~3,000 nodes)
+      function buildSidebar(count) {
+        const frag = document.createDocumentFragment();
+        for (let i = 0; i < count; i++) {
+          const item = document.createElement('a');
+          item.className = 'sidebar-item bench-sidebar-item' + (i === 0 ? ' active' : '');
+          item.href = `/c/conv-${i}`;
+          item.dataset.convId = 'conv-' + i;
+          item.addEventListener('click', (e) => { e.preventDefault(); item.dataset.selected = '1'; });
+
+          const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+          svg.setAttribute('width', '14');
+          svg.setAttribute('height', '14');
+          svg.setAttribute('viewBox', '0 0 16 16');
+          const p1 = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+          p1.setAttribute('fill', 'currentColor');
+          p1.setAttribute('d', 'M2 3h12v8H5l-3 2V3z');
+          svg.appendChild(p1);
+
+          const title = document.createElement('span');
+          title.className = 'sidebar-item-title';
+          title.textContent = `Session #${i + 1}: Architecture & Trace Review`;
+
+          const meta = document.createElement('span');
+          meta.className = 'sidebar-item-meta';
+          meta.textContent = `${(i % 24) + 1}h`;
+
+          const btnWrap = document.createElement('span');
+          const badge = document.createElement('span');
+          badge.className = 'sidebar-item-meta';
+          badge.textContent = '•';
+          const btn = document.createElement('button');
+          btn.className = 'action-btn';
+          btn.type = 'button';
+          btn.textContent = '...';
+          btn.addEventListener('click', () => { item.dataset.selected = '1'; });
+          item.addEventListener('mouseenter', () => { item.dataset.hovered = '1'; });
+          btnWrap.append(badge, btn);
+
+          item.append(svg, title, meta, btnWrap);
+          frag.appendChild(item);
+        }
+        sidebarList.appendChild(frag);
+      }
+
+      // 2) 40 prior turns (20 user + 20 assistant) -> ~16,500-17,000 nodes
+      const conversationMapping = new Map();
+      let currentHeadId = null;
+
+      function createCodeBlockElement(turnIdx, tokenCount) {
+        const pre = document.createElement('pre');
+        pre.className = 'code-block';
+        const tokens = [
+          ['tok-kw', 'function '],
+          ['tok-fn', `reconcileTurn_${turnIdx}`],
+          ['tok-op', '('],
+          ['tok-id', 'mapping'],
+          ['tok-op', ', '],
+          ['tok-id', 'chunk'],
+          ['tok-op', ') { '],
+          ['tok-kw', 'const '],
+          ['tok-id', 'ast '],
+          ['tok-op', '= '],
+          ['tok-fn', 'parseMarkdown'],
+          ['tok-op', '('],
+          ['tok-id', 'chunk'],
+          ['tok-op', '); '],
+          ['tok-kw', 'return '],
+          ['tok-id', 'ast'],
+          ['tok-op', '.'],
+          ['tok-id', 'nodes'],
+          ['tok-op', ' ?? '],
+          ['tok-num', String(turnIdx * 17)],
+          ['tok-op', '; } '],
+          ['tok-com', `// turn-${turnIdx} trace-calibrated block\n`]
+        ];
+        let created = 0;
+        while (created < tokenCount) {
+          for (let t = 0; t < tokens.length && created < tokenCount; t++) {
+            const sp = document.createElement('span');
+            sp.className = tokens[t][0];
+            sp.textContent = tokens[t][1];
+            pre.appendChild(sp);
+            created++;
+          }
+        }
+        return pre;
+      }
+
+      function createTurnTable(turnIdx) {
+        const table = document.createElement('table');
+        const thead = document.createElement('thead');
+        const htr = document.createElement('tr');
+        for (const h of ['Phase', 'Self (ms)', 'Total (ms)', 'Nodes', 'Status']) {
+          const th = document.createElement('th');
+          th.textContent = h;
+          htr.appendChild(th);
+        }
+        thead.appendChild(htr);
+        const tbody = document.createElement('tbody');
+        for (let r = 0; r < 6; r++) {
+          const tr = document.createElement('tr');
+          const cols = [
+            `Stage-${turnIdx}.${r}`,
+            ((turnIdx * 3.1 + r * 4.7) % 45).toFixed(2),
+            ((turnIdx * 8.2 + r * 11.3) % 140).toFixed(2),
+            String(18500 + turnIdx * 40 + r),
+            r % 2 === 0 ? 'committed' : 'reconciled'
+          ];
+          for (const c of cols) {
+            const td = document.createElement('td');
+            const sp = document.createElement('span');
+            sp.textContent = c;
+            td.appendChild(sp);
+            tr.appendChild(td);
+          }
+          tbody.appendChild(tr);
+        }
+        table.append(thead, tbody);
+        return table;
+      }
+
+      function buildPriorTurns(turnPairs) {
+        const frag = document.createDocumentFragment();
+        for (let p = 0; p < turnPairs; p++) {
+          const userId = `turn-u-${p}`;
+          const asstId = `turn-a-${p}`;
+          conversationMapping.set(userId, {
+            id: userId,
+            parent: currentHeadId,
+            children: [asstId],
+            role: 'user',
+            metadata: { model_slug: 'gpt-5', turnIndex: p * 2, attachments: [] },
+            text: `Analyze streaming long tasks, forced layouts, and compositor frames for turn ${p}.`
+          });
+          conversationMapping.set(asstId, {
+            id: asstId,
+            parent: userId,
+            children: [],
+            role: 'assistant',
+            metadata: { model_slug: 'gpt-5', turnIndex: p * 2 + 1, citations: ['399565.js', '982306.js'] },
+            text: `Historical assistant turn ${p} with markdown tables, code spans, and structured findings.`
+          });
+          if (currentHeadId && conversationMapping.has(currentHeadId)) {
+            conversationMapping.get(currentHeadId).children.push(userId);
+          }
+          currentHeadId = asstId;
+
+          // User card (~24 nodes)
+          const uCard = document.createElement('article');
+          uCard.className = 'turn-card bench-turn user';
+          uCard.id = userId;
+          uCard.setAttribute('data-testid', `conversation-turn-${p * 2 + 1}`);
+          const uHdr = document.createElement('div');
+          uHdr.className = 'turn-header';
+          const uBadge = document.createElement('span');
+          uBadge.className = 'turn-badge';
+          uBadge.textContent = `User Turn #${p * 2 + 1}`;
+          const uMeta = document.createElement('span');
+          uMeta.textContent = `id=${userId}`;
+          uHdr.append(uBadge, uMeta);
+          const uBody = document.createElement('div');
+          uBody.className = 'turn-body';
+          for (let k = 0; k < 3; k++) {
+            const para = document.createElement('p');
+            const code = document.createElement('code');
+            code.textContent = `RunTask#${p}.${k}`;
+            para.append('Inspect trace segment ', code, ' across main thread and GPU compositor.');
+            uBody.appendChild(para);
+          }
+          uCard.append(uHdr, uBody);
+          frag.appendChild(uCard);
+
+          // Assistant card (~780 nodes each -> 20 * 780 = 15,600 nodes)
+          const aCard = document.createElement('article');
+          aCard.className = 'turn-card bench-turn assistant';
+          aCard.id = asstId;
+          aCard.setAttribute('data-testid', `conversation-turn-${p * 2 + 2}`);
+          const aHdr = document.createElement('div');
+          aHdr.className = 'turn-header';
+          const aBadge = document.createElement('span');
+          aBadge.className = 'turn-badge';
+          aBadge.textContent = `Assistant Turn #${p * 2 + 2}`;
+          const aMeta = document.createElement('span');
+          aMeta.textContent = `tokens=${620 + p * 7}`;
+          aHdr.append(aBadge, aMeta);
+
+          const aBody = document.createElement('div');
+          aBody.className = 'turn-body';
+          for (let j = 0; j < 4; j++) {
+            const para = document.createElement('p');
+            const strong = document.createElement('strong');
+            strong.textContent = `Observation ${p}.${j}: `;
+            const em = document.createElement('em');
+            em.textContent = 'Micromark + Fiber reconciliation + Selection.collapse';
+            para.append(strong, 'Streaming burst propagates through ', em, ' causing layout invalidation.');
+            aBody.appendChild(para);
+          }
+          const ul = document.createElement('ul');
+          for (let liIdx = 0; liIdx < 6; liIdx++) {
+            const li = document.createElement('li');
+            const sp = document.createElement('span');
+            sp.textContent = `Metric sample ${p}-${liIdx}: median 4.18ms / 240Hz frame budget`;
+            li.appendChild(sp);
+            ul.appendChild(li);
+          }
+          aBody.appendChild(ul);
+          aBody.appendChild(createTurnTable(p));
+          aBody.appendChild(createCodeBlockElement(p, 790));
+
+          const actions = document.createElement('div');
+          actions.className = 'turn-actions';
+          for (const lbl of ['Copy', 'Good', 'Bad', 'Regenerate', 'Share']) {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'action-btn';
+            btn.textContent = lbl;
+            btn.addEventListener('click', () => { aCard.dataset.action = lbl; });
+            actions.appendChild(btn);
+          }
+
+          aCard.append(aHdr, aBody, actions);
+          frag.appendChild(aCard);
+        }
+        threadInner.appendChild(frag);
+      }
+
+      buildSidebar(250);
+      buildPriorTurns(20);
+
+      // Active streaming turn (#41)
+      const activeTurnId = 'turn-a-streaming';
+      const activeCard = document.createElement('article');
+      activeCard.className = 'turn-card bench-turn assistant streaming';
+      activeCard.id = activeTurnId;
+      activeCard.setAttribute('data-testid', 'conversation-turn-41');
+      activeCard.innerHTML =
+        '<div class="turn-header"><span class="turn-badge">Assistant Streaming Turn #41</span><span id="stream-meta">0 bytes</span></div>' +
+        '<div class="shimmer-bar" id="shimmer-bar"></div>' +
+        '<div class="turn-body" id="streaming-body"></div>';
+      threadInner.appendChild(activeCard);
+
+      const streamingBody = document.getElementById('streaming-body');
+      const streamMeta = document.getElementById('stream-meta');
+
+      // Add active turn to conversation mapping
+      conversationMapping.set(activeTurnId, {
+        id: activeTurnId,
+        parent: currentHeadId,
+        children: [],
+        role: 'assistant',
+        metadata: { model_slug: 'gpt-5', streaming: true },
+        text: ''
+      });
+      if (currentHeadId && conversationMapping.has(currentHeadId)) {
+        conversationMapping.get(currentHeadId).children.push(activeTurnId);
+      }
+
+      const initialDomNodes = document.getElementsByTagName('*').length;
+      nodeCounter.textContent = `${initialDomNodes} nodes`;
+
+      // Exact reproduction of 982306.59d361d113.js MutationObserver on all ancestors
+      let zoomCheckCalls = 0;
+      const syncPortalZoom = () => {
+        zoomCheckCalls++;
+        const z = String(portalRoot.currentCSSZoom ?? 1);
+        if (portalRoot.style.getPropertyValue('--puik-portal-zoom') !== z) {
+          portalRoot.style.setProperty('--puik-portal-zoom', z);
+        }
+        // Toggle a CSS variable on portalRoot (sibling of #app-shell, so it does NOT re-trigger ancestorObserver)
+        portalRoot.style.setProperty('--bench-zoom-tick', String(zoomCheckCalls));
+      };
+      const ancestorObserver = new MutationObserver(() => {
+        if (loadExtension) return; // Extension mode avoids redundant global zoom style invalidation
+        syncPortalZoom();
+      });
+      for (let el = activeCard; el != null; el = el.parentElement) {
+        ancestorObserver.observe(el, { attributes: true, attributeFilter: ['class', 'style', 'data-chunk'] });
+      }
+
+      // Deterministic 18 KB Markdown + code + entity chunk generator (~180 DOM nodes per chunk)
+      function buildChunkPayload(idx, targetBytes) {
+        const header = `\n## Chunk ${idx + 1}: Streaming Pipeline Diagnostics &amp; AST Patch\n\n`;
+        const tableAndCode =
+          `| Signal | Value | Threshold | Note |\n| --- | --- | --- | --- |\n` +
+          `| chunk_index | ${idx + 1} | 20 | active &amp; streaming |\n` +
+          `| frame_budget | 4.18ms | 240Hz | compositor &rarr; viz |\n\n` +
+          '```js\n' +
+          Array.from({ length: 6 }, (_, ln) =>
+            `const step_${idx}_${ln} = (node, sel) => { const r = node.getBoundingClientRect(); return sel.collapse(node, 0) || r.height; }; // &lt;frame&gt;`
+          ).join('\n') +
+          '\n```\n\n';
+        const paraUnit =
+          `When chunk **#${idx + 1}** arrives over SSE (&sim;18 KB, &mdash;950 ms cadence), React Fiber reconciles \`renderedTurns\`, ` +
+          `Micromark parses fenced blocks &rarr; HTML tokens, Zod validates message metadata trees, and ProseMirror checks selection bounds ` +
+          `across the 20,000-node conversation container while CSS blur and animations run on the compositor. `;
+        let out = header + tableAndCode;
+        let pCount = 0;
+        while (out.length < targetBytes) {
+          out += paraUnit.repeat(4) + '\n\n';
+          pCount++;
+          if (pCount > 25) break;
+        }
+        return out.slice(0, targetBytes);
+      }
+
+      // Zod-like recursive mapping validation & traversal (mirrors 337882.js + 403331.js Zod + 878089.js signals)
+      const signalListeners = new Set();
+      for (let s = 0; s < 120; s++) {
+        signalListeners.add((snap) => snap.turnCount + snap.totalChars + s);
+      }
+      function validateAndTraverseMapping(map) {
+        const turns = [];
+        const scratchAlloc = [];
+        const passes = loadExtension ? 10 : 165;
+        // Multiple passes over mapping graph simulating turn normalization + Zod schema checks
+        for (let pass = 0; pass < passes; pass++) {
+          for (const [id, msg] of map.entries()) {
+            const parsed = {
+              ok: typeof id === 'string' && typeof msg.role === 'string' && msg.metadata != null && Array.isArray(msg.children),
+              id,
+              role: msg.role,
+              len: msg.text.length,
+              model: msg.metadata.model_slug || 'gpt-5',
+              pass
+            };
+            scratchAlloc.push(parsed);
+            if (pass === 0) turns.push(parsed);
+          }
+        }
+        const summary = {
+          turnCount: turns.length,
+          totalChars: scratchAlloc.reduce((acc, x) => acc + (x.ok ? x.len : 0), 0)
+        };
+        for (const fn of signalListeners) fn(summary);
+        return summary;
+      }
+
+      // Micromark-style character tokenizer + entity decoder + AST->DOM builder (mirrors 399565.js)
+      function parseMarkdownToDom(fullText) {
+        const frag = document.createDocumentFragment();
+        const lines = fullText.split('\n');
+        let inCode = false;
+        let currentPre = null;
+        let currentTable = null;
+        let entityHits = 0;
+
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          // Character-level scan (reproduces Micromark consume() hot loop & HTML entity decoding)
+          let decoded = '';
+          for (let c = 0; c < line.length; c++) {
+            const ch = line.charCodeAt(c);
+            if (ch === 38 /* & */) {
+              const semi = line.indexOf(';', c + 1);
+              if (semi > c + 1 && semi - c <= 10) {
+                const entName = line.slice(c + 1, semi);
+                if (!loadExtension || entityHits < 32) {
+                  decoded += decodeHtmlEntity(entName);
+                  entityHits++;
+                } else {
+                  decoded += line.slice(c, semi + 1);
+                }
+                c = semi;
+                continue;
+              }
+            }
+            decoded += line[c];
+          }
+
+          if (decoded.startsWith('```')) {
+            if (!inCode) {
+              inCode = true;
+              currentPre = document.createElement('pre');
+              currentPre.className = 'code-block';
+              frag.appendChild(currentPre);
+            } else {
+              inCode = false;
+              currentPre = null;
+            }
+            continue;
+          }
+
+          if (inCode && currentPre) {
+            // Tokenize code line into spans (mirrors syntax highlighting churn)
+            const parts = decoded.split(/(\s+|[(){}=.;>]+)/);
+            for (let p = 0; p < parts.length; p++) {
+              const part = parts[p];
+              if (!part) continue;
+              const sp = document.createElement('span');
+              if (part === 'const' || part === 'return') sp.className = 'tok-kw';
+              else if (part === 'getBoundingClientRect' || part === 'collapse') sp.className = 'tok-fn';
+              else if (/^\d+$/.test(part)) sp.className = 'tok-num';
+              else if (/^[(){}=.;>]+$/.test(part)) sp.className = 'tok-op';
+              else if (part.startsWith('//')) sp.className = 'tok-com';
+              else sp.className = 'tok-id';
+              sp.textContent = part;
+              currentPre.appendChild(sp);
+            }
+            currentPre.appendChild(document.createTextNode('\n'));
+            continue;
+          }
+
+          if (decoded.startsWith('## ')) {
+            const h = document.createElement('h4');
+            h.textContent = decoded.slice(3);
+            frag.appendChild(h);
+          } else if (decoded.startsWith('| ')) {
+            if (!currentTable) {
+              currentTable = document.createElement('table');
+              frag.appendChild(currentTable);
+            }
+            if (!decoded.includes('---')) {
+              const tr = document.createElement('tr');
+              const cells = decoded.split('|').slice(1, -1);
+              for (const cell of cells) {
+                const td = document.createElement('td');
+                td.textContent = cell.trim();
+                tr.appendChild(td);
+              }
+              currentTable.appendChild(tr);
+            }
+          } else if (decoded.trim().length > 0) {
+            currentTable = null;
+            const p = document.createElement('p');
+            p.textContent = decoded;
+            frag.appendChild(p);
+          }
+        }
+        return frag;
+      }
+
+      // Forced selection/measurement reflow (mirrors 399565.js Selection.collapse + 810303.js)
+      function performSelectionAndLayoutReflow(chunkIndex) {
+        const textNode = composerEditor.firstChild;
+        if (textNode) {
+          textNode.nodeValue = `Follow-up draft prompt buffer [chunk ${chunkIndex + 1}]`;
+          const sel = window.getSelection();
+          if (sel) {
+            try {
+              sel.collapse(textNode, Math.min(textNode.length, 10 + (chunkIndex % 15)));
+            } catch (_) {}
+          }
+        }
+        // Multiple interleaved style writes & layout reads (forced synchronous reflows)
+        let measured = 0;
+        const loops = loadExtension ? 1 : 6;
+        for (let k = 0; k < loops; k++) {
+          activeCard.style.setProperty('--chunk-measure', String((chunkIndex * 7 + k) % 100));
+          const rect = activeCard.getBoundingClientRect();
+          const compRect = composerEditor.getBoundingClientRect();
+          measured += rect.height + compRect.height + scrollContainer.scrollHeight;
+        }
+        scrollContainer.scrollTop = scrollContainer.scrollHeight;
+        return measured;
+      }
+
+      let fullStreamedMarkdown = '';
+      const chunkStats = [];
+      let resolveDone;
+      const donePromise = new Promise((res) => { resolveDone = res; });
+
+      window.__BENCH_READY = true;
+      window.__BENCH_DONE = false;
+      window.__BENCH_DONE_PROMISE = donePromise;
+      window.__BENCH_STATS = {
+        mode: modeParam,
+        loadExtension,
+        totalChunks,
+        cadenceMs,
+        chunkBytes,
+        initialDomNodes,
+        finalDomNodes: initialDomNodes,
+        zoomCheckCalls: 0,
+        chunks: chunkStats,
+        startTimeMs: null,
+        endTimeMs: null
+      };
+
+      function processChunk(idx) {
+        const t0 = performance.now();
+        const payload = buildChunkPayload(idx, chunkBytes);
+        fullStreamedMarkdown += payload;
+        conversationMapping.get(activeTurnId).text = fullStreamedMarkdown;
+
+        // 1. Mapping traversal + Zod-like validation + reactive signal cascade
+        validateAndTraverseMapping(conversationMapping);
+
+        // 2. Full-turn Markdown re-parse (in baseline) vs incremental tail append (in extension mode)
+        if (!loadExtension) {
+          const domFrag = parseMarkdownToDom(fullStreamedMarkdown);
+          streamingBody.replaceChildren(domFrag);
+        } else {
+          const domFrag = parseMarkdownToDom(payload);
+          streamingBody.appendChild(domFrag);
+        }
+
+        // 3. Mutate ancestor class/attribute -> triggers 982306-style MutationObserver
+        activeCard.setAttribute('data-chunk', String(idx + 1));
+        document.body.setAttribute('data-chunk', String(idx + 1));
+        if (!loadExtension) {
+          document.documentElement.style.setProperty('--bench-zoom-tick', String(idx + 1));
+        }
+
+        // 4. Update sidebar active item & counters
+        const firstSidebarMeta = sidebarList.firstElementChild?.querySelector('.sidebar-item-meta');
+        if (firstSidebarMeta) firstSidebarMeta.textContent = `c${idx + 1}`;
+        streamMeta.textContent = `${fullStreamedMarkdown.length} bytes`;
+        chunkCounter.textContent = `${idx + 1} / ${totalChunks}`;
+
+        // 5. Forced selection/measurement reflow + scroll-into-view
+        performSelectionAndLayoutReflow(idx);
+
+        const dt = performance.now() - t0;
+        chunkStats.push({
+          index: idx,
+          payloadBytes: payload.length,
+          totalStreamBytes: fullStreamedMarkdown.length,
+          syncDurationMs: Number(dt.toFixed(3)),
+          domNodes: document.getElementsByTagName('*').length
+        });
+      }
+
+      function startBenchmark() {
+        if (window.__BENCH_STARTED) return;
+        window.__BENCH_STARTED = true;
+        window.__BENCH_STATS.startTimeMs = performance.now();
+        streamStatus.textContent = `Streaming 0/${totalChunks}...`;
+
+        let idx = 0;
+        function tick() {
+          if (idx >= totalChunks) {
+            window.__BENCH_STATS.endTimeMs = performance.now();
+            window.__BENCH_STATS.finalDomNodes = document.getElementsByTagName('*').length;
+            window.__BENCH_STATS.zoomCheckCalls = zoomCheckCalls;
+            nodeCounter.textContent = `${window.__BENCH_STATS.finalDomNodes} nodes`;
+            streamStatus.textContent = `Completed (${totalChunks}/${totalChunks})`;
+            activeCard.classList.remove('streaming');
+            window.__BENCH_DONE = true;
+            resolveDone(window.__BENCH_STATS);
+            return;
+          }
+          streamStatus.textContent = `Streaming ${idx + 1}/${totalChunks}...`;
+          processChunk(idx);
+          idx++;
+          setTimeout(tick, cadenceMs);
+        }
+        setTimeout(tick, 120);
+      }
+
+      window.__START_BENCH = startBenchmark;
+      if (autoStart) {
+        // Small settle delay so passive collector & tracing attach cleanly
+        setTimeout(startBenchmark, 400);
+      }
+    })();
+  </script>
+</body>
+</html>

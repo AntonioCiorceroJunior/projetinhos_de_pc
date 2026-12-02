@@ -8,7 +8,7 @@ Coleção de utilitários nativos sob medida para Windows (além de configuraç�
 
 Muitos drivers e softwares de fabricantes (como suites de mouse/headset e overlays) consomem bastante memória RAM, iniciam múltiplos serviços extras e muitas vezes não oferecem exatamente o comportamento que queremos.
 
-Este repositório reúne **5 projetos independentes**, organizados por funcionalidade, que conversam diretamente com o hardware, com a rede local/USB e com as APIs nativas do Windows usando apenas recursos já embutidos no sistema operacional.
+Este repositório reúne **6 projetos independentes**, organizados por funcionalidade, que conversam diretamente com o hardware, com a rede local/USB e com as APIs nativas do Windows usando apenas recursos já embutidos no sistema operacional (além de ferramentas de diagnóstico e extensão de navegador sob medida).
 
 ---
 
@@ -38,6 +38,7 @@ Todos os utilitários seguem quatro princípios:
 | **Peripheral Battery Tray** | [`peripheral-battery-tray/`](./peripheral-battery-tray/README.md) | Mostra a bateria em tempo real com **1 ícone separado por periférico** na bandeja do Windows (ATK X1 Ultimate 2.0, Corsair HS80 RGB, HyperX Cloud III S Wireless e Bluetooth automático). | C# (.NET 4.x), Win32 HID Overlapped I/O, protocolo Corsair Bragi, SetupAPI Bluetooth (`DEVPKEY_Bluetooth_Battery`), WinForms + GDI+ |
 | **Phone Audio Bridge** | [`phone-audio-bridge/`](./phone-audio-bridge/README.md) | Transforma o celular Android em receptor de áudio **100% nativo via Cabo USB (ADB)** para usar fone Bluetooth no PC sem adaptador Bluetooth nem navegador: captura WASAPI Event-Driven (`10 ms` + keepalive em silêncio), abre pop-up automático ao plugar o cabo, implanta sozinho o mini-APK C++ **AAudio** (`localabstract` Unix socket, zero TCP/Nagle) e traz controle adaptativo de latência (`10 → 1 ms` silencioso ou auto-estabilização sob demanda). | C# (.NET 4.x), WASAPI Loopback (`avrt.dll` Pro Audio), `adb forward localabstract`, Android NDK C++17 (`libaaudio`), JNI, `ForegroundService` (`mediaPlayback`) |
 | **CS2 Treino & Binds** | [`cs2-treino-binds/`](./cs2-treino-binds/README.md) | Arquivos `.cfg` prontos para treino no Counter-Strike 2: modo treino livre de granadas/spray com binds (`V`, `I`, `K`, `O`, `P`), modo vs 10 bots difíceis (`treino2`), `autoexec.cfg` e instalador automático. | Source 2 CFG (`treino.cfg`, `treino2.cfg`, `autoexec.cfg`), PowerShell |
+| **ChatGPT Performance Lab** | [`chatgpt-performance-lab/`](./chatgpt-performance-lab/README.md) | Laboratório de engenharia de performance para diagnosticar microtravamentos no `chatgpt.com` (Brave e app Windows) + extensão local **ChatGPT Performance Guard** (Manifest V3) com 6 controles CSS/isolamento e HUD em Shadow DOM (`-73,9%` em Task, `-43,4%` em TBT). | Extensão Manifest V3 (JS/CSS), Node.js `v24+` (CDP, análise de trace/rede), PowerShell |
 
 ---
 
@@ -72,6 +73,16 @@ projetinhos_de_pc/
 │   ├── ConfigurarAtkAdmin.ps1     # Registra tarefa agendada elevada (Admin/UIPI)
 │   ├── build.ps1                  # Compila AtkQuickSwitch.exe com csc.exe
 │   └── README.md                  # Documentação detalhada do projeto
+├── chatgpt-performance-lab/
+│   ├── extension/                 # Extensão Manifest V3 (ChatGPT Performance Guard)
+│   ├── reports/                   # Relatórios de forense de trace, sistema, rede e benchmarks
+│   ├── scripts/                   # Orquestrador PowerShell + analisadores/benchmarks Node.js (CDP)
+│   ├── DIAGNOSTICO_TECNICO.md     # Auditoria completa de SO, GPU, trace DevTools e baseline
+│   ├── ANALISE_CAUSA_RAIZ.md      # Cadeia causal comprovada dos engasgos no streaming
+│   ├── PLANO_DE_CORRECAO.md       # Guia de instalação da extensão e mitigações reversíveis
+│   ├── RESULTADOS_ANTES_DEPOIS.md # Métricas objetivas antes/depois por controle
+│   ├── RELATORIO_SUPORTE_OPENAI.md # Dossiê técnico reproduzível para a engenharia da OpenAI
+│   └── README.md                  # Resumo executivo e instruções do laboratório
 ├── cs2-treino-binds/
 │   ├── InstalarCfgsCS2.ps1        # Localiza a pasta cfg do CS2 e instala com backup
 │   ├── README.md                  # Lista completa das binds, aliases e uso
@@ -149,6 +160,14 @@ cd projetinhos_de_pc
   .\InstalarCfgsCS2.ps1
   ```
   *(Copia `treino.cfg`, `treino2.cfg` e `autoexec.cfg` para a pasta `game\csgo\cfg` do CS2; no console do jogo execute `exec treino` ou `exec treino2` — veja [`cs2-treino-binds/README.md`](./cs2-treino-binds/README.md).)*
+
+* **ChatGPT Performance Lab (Benchmark CDP + Extensão Brave):**
+  ```powershell
+  cd chatgpt-performance-lab
+  # Requer Node.js v24+ e Brave/Chrome instalado (somente leitura no Windows):
+  powershell -ExecutionPolicy Bypass -File .\scripts\run-benchmark-suite.ps1 -Mode BeforeAfter -Reps 3
+  ```
+  *(Para instalar a extensão **ChatGPT Performance Guard** no Brave: abra `brave://extensions`, ative o **Modo do desenvolvedor**, clique em **Carregar sem compactação** e selecione a pasta `chatgpt-performance-lab\extension\` — veja [`chatgpt-performance-lab/README.md`](./chatgpt-performance-lab/README.md) e [`chatgpt-performance-lab/extension/README_EXTENSAO.md`](./chatgpt-performance-lab/extension/README_EXTENSAO.md).)*
 
 > **Nota sobre Política de Execução do PowerShell:** caso o Windows bloqueie a execução de algum `.ps1` localmente, rode com:
 > `powershell -ExecutionPolicy Bypass -File .\nome-do-script.ps1`

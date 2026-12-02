@@ -1,0 +1,296 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ChatGPT Performance Guard</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --surface: #171b26;
+      --surface-2: #1f2534;
+      --border: rgba(255, 255, 255, 0.1);
+      --text: #e7ebf3;
+      --muted: #98a2b3;
+      --accent: #10a37f;
+      --accent-hover: #0d8c6d;
+      --warn: #f59e0b;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      padding: 14px;
+      width: 340px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      font-size: 13px;
+      line-height: 1.4;
+    }
+
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+
+    .title {
+      font-size: 14px;
+      font-weight: 700;
+      margin: 0;
+    }
+
+    .version {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .status-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      font-size: 11.5px;
+      margin-bottom: 10px;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--muted);
+    }
+
+    .status-bar.on-site .status-dot {
+      background: var(--accent);
+    }
+
+    .status-bar.off-site .status-dot {
+      background: var(--warn);
+    }
+
+    .presets {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 6px;
+      margin-bottom: 12px;
+    }
+
+    button {
+      font: inherit;
+      cursor: pointer;
+      border-radius: 8px;
+      padding: 8px 10px;
+      border: 1px solid var(--border);
+      transition: background-color 120ms ease, border-color 120ms ease;
+    }
+
+    .btn-primary {
+      background: var(--accent);
+      color: #ffffff;
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    .btn-primary:hover {
+      background: var(--accent-hover);
+    }
+
+    .btn-secondary {
+      background: var(--surface);
+      color: var(--text);
+      font-size: 12px;
+    }
+
+    .btn-secondary:hover {
+      background: var(--surface-2);
+    }
+
+    .toggles {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .toggle-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      cursor: pointer;
+    }
+
+    .toggle-row:hover {
+      background: var(--surface-2);
+    }
+
+    .toggle-info {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+    }
+
+    .toggle-label {
+      font-weight: 600;
+      font-size: 12.5px;
+    }
+
+    .toggle-desc {
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .switch {
+      position: relative;
+      width: 36px;
+      height: 20px;
+      flex-shrink: 0;
+    }
+
+    .switch input {
+      opacity: 0;
+      width: 0;
+      height: 0;
+      position: absolute;
+    }
+
+    .slider {
+      position: absolute;
+      inset: 0;
+      background: #2f3648;
+      border-radius: 999px;
+      transition: background-color 150ms ease;
+    }
+
+    .slider::before {
+      content: "";
+      position: absolute;
+      height: 14px;
+      width: 14px;
+      left: 3px;
+      bottom: 3px;
+      background: #ffffff;
+      border-radius: 50%;
+      transition: transform 150ms ease;
+    }
+
+    .switch input:checked + .slider {
+      background: var(--accent);
+    }
+
+    .switch input:checked + .slider::before {
+      transform: translateX(16px);
+    }
+
+    .footer-note {
+      margin-top: 10px;
+      font-size: 10.5px;
+      color: var(--muted);
+      text-align: center;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <h1 class="title">ChatGPT Performance Guard</h1>
+    <span class="version">v1.0.0</span>
+  </div>
+
+  <div class="status-bar" id="site-status">
+    <span class="status-dot"></span>
+    <span id="site-status-text">Verificando aba ativa...</span>
+  </div>
+
+  <div class="presets">
+    <button type="button" class="btn-primary" id="btn-perf-preset">Modo Performance (Recomendado)</button>
+    <button type="button" class="btn-secondary" id="btn-reset-default">Restaurar Padrão (Tudo OFF)</button>
+  </div>
+
+  <div class="toggles">
+    <label class="toggle-row" for="toggle-containTurns">
+      <div class="toggle-info">
+        <span class="toggle-label">Conter turnos fora da tela</span>
+        <span class="toggle-desc">Aplica content-visibility em turnos antigos (preserva os 2 últimos e edição).</span>
+      </div>
+      <span class="switch">
+        <input type="checkbox" id="toggle-containTurns" data-key="containTurns" />
+        <span class="slider"></span>
+      </span>
+    </label>
+
+    <label class="toggle-row" for="toggle-isolateSidebar">
+      <div class="toggle-info">
+        <span class="toggle-label">Isolar barra lateral</span>
+        <span class="toggle-desc">Contém layout/paint de links antigos do histórico na sidebar.</span>
+      </div>
+      <span class="switch">
+        <input type="checkbox" id="toggle-isolateSidebar" data-key="isolateSidebar" />
+        <span class="slider"></span>
+      </span>
+    </label>
+
+    <label class="toggle-row" for="toggle-reduceAnimations">
+      <div class="toggle-info">
+        <span class="toggle-label">Reduzir animações e blur</span>
+        <span class="toggle-desc">Remove backdrop-filter pesado, shimmer e transições decorativas.</span>
+      </div>
+      <span class="switch">
+        <input type="checkbox" id="toggle-reduceAnimations" data-key="reduceAnimations" />
+        <span class="slider"></span>
+      </span>
+    </label>
+
+    <label class="toggle-row" for="toggle-stabilizeScroll">
+      <div class="toggle-info">
+        <span class="toggle-label">Estabilizar rolagem</span>
+        <span class="toggle-desc">Define scroll-behavior: auto e overflow-anchor no container principal.</span>
+      </div>
+      <span class="switch">
+        <input type="checkbox" id="toggle-stabilizeScroll" data-key="stabilizeScroll" />
+        <span class="slider"></span>
+      </span>
+    </label>
+
+    <label class="toggle-row" for="toggle-slimCodeBlocks">
+      <div class="toggle-info">
+        <span class="toggle-label">Otimizar blocos de código</span>
+        <span class="toggle-desc">Aplica content-visibility em &lt;pre&gt; de turnos anteriores.</span>
+      </div>
+      <span class="switch">
+        <input type="checkbox" id="toggle-slimCodeBlocks" data-key="slimCodeBlocks" />
+        <span class="slider"></span>
+      </span>
+    </label>
+
+    <label class="toggle-row" for="toggle-realtimeHud">
+      <div class="toggle-info">
+        <span class="toggle-label">HUD de telemetria local</span>
+        <span class="toggle-desc">Exibe FPS, rAF p95/p99, Long Tasks/min, DOM e Heap em Shadow DOM.</span>
+      </div>
+      <span class="switch">
+        <input type="checkbox" id="toggle-realtimeHud" data-key="realtimeHud" />
+        <span class="slider"></span>
+      </span>
+    </label>
+  </div>
+
+  <div class="footer-note" id="save-note">100% local · Apenas CSS/HUD em chatgpt.com</div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

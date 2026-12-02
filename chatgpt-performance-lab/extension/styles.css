@@ -1,0 +1,79 @@
+/* ChatGPT Performance Guard — Pure CSS optimizations
+ * Gated strictly via data-cgpt-perf-* attributes on <html> (never class/style)
+ * to avoid triggering ChatGPT's ancestor MutationObserver (982306.js).
+ */
+
+/* 1. Off-screen turn containment (never clips last 2 turns or focused/editing turns) */
+html[data-cgpt-perf-turns="1"] article[data-testid^="conversation-turn-"]:not(:nth-last-child(-n+2)):not(:focus-within):not(:has(textarea, [contenteditable="true"])),
+html[data-cgpt-perf-turns="1"] [data-turn-key]:not(:nth-last-child(-n+2)):not(:focus-within):not(:has(textarea, [contenteditable="true"])),
+html[data-cgpt-perf-turns="1"] .bench-turn:not(:nth-last-child(-n+2)):not(:focus-within):not(:has(textarea, [contenteditable="true"])) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 320px;
+  contain: layout style;
+}
+
+/* 2. Sidebar history isolation */
+html[data-cgpt-perf-sidebar="1"] nav a[href*="/c/"],
+html[data-cgpt-perf-sidebar="1"] nav a[href*="/g/"],
+html[data-cgpt-perf-sidebar="1"] .bench-sidebar-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 36px;
+  contain: layout style paint;
+}
+
+/* 3. Reduce heavy backdrop blur, decorative shimmer/pulse, and non-essential transitions
+ *    (Targeted selectors only — avoids universal `*` matching across 20k+ code spans)
+ */
+html[data-cgpt-perf-anim="1"] header,
+html[data-cgpt-perf-anim="1"] nav,
+html[data-cgpt-perf-anim="1"] aside,
+html[data-cgpt-perf-anim="1"] .topbar,
+html[data-cgpt-perf-anim="1"] .sidebar-header,
+html[data-cgpt-perf-anim="1"] .composer-box,
+html[data-cgpt-perf-anim="1"] [class*="backdrop-blur"] {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+html[data-cgpt-perf-anim="1"] .ambient-orb {
+  display: none !important;
+  animation: none !important;
+}
+
+html[data-cgpt-perf-anim="1"] .shimmer-bar,
+html[data-cgpt-perf-anim="1"] .pulse-dot,
+html[data-cgpt-perf-anim="1"] [class*="animate-"]:not([role="progressbar"]):not([aria-busy="true"]),
+html[data-cgpt-perf-anim="1"] [class*="shimmer"] {
+  animation: none !important;
+}
+
+html[data-cgpt-perf-anim="1"] a,
+html[data-cgpt-perf-anim="1"] button,
+html[data-cgpt-perf-anim="1"] article,
+html[data-cgpt-perf-anim="1"] [class*="transition"] {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  animation-delay: 0ms !important;
+  transition-duration: 0.001ms !important;
+  transition-delay: 0ms !important;
+}
+
+/* 4. Stabilize scroll containers */
+html[data-cgpt-perf-scroll="1"] main,
+html[data-cgpt-perf-scroll="1"] [data-scroll-root],
+html[data-cgpt-perf-scroll="1"] .bench-scroll,
+html[data-cgpt-perf-scroll="1"] main [class*="overflow-y-auto"],
+html[data-cgpt-perf-scroll="1"] nav [class*="overflow-y-auto"] {
+  scroll-behavior: auto !important;
+  overflow-anchor: auto;
+  overscroll-behavior-y: contain;
+}
+
+/* 5. Slim off-screen code blocks (<pre>) inside non-last-2, non-editing turns */
+html[data-cgpt-perf-code="1"] article[data-testid^="conversation-turn-"]:not(:nth-last-child(-n+2)):not(:focus-within):not(:has(textarea, [contenteditable="true"])) pre,
+html[data-cgpt-perf-code="1"] [data-turn-key]:not(:nth-last-child(-n+2)):not(:focus-within):not(:has(textarea, [contenteditable="true"])) pre,
+html[data-cgpt-perf-code="1"] .bench-turn:not(:nth-last-child(-n+2)):not(:focus-within):not(:has(textarea, [contenteditable="true"])) pre {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 220px;
+  contain: content;
+}
