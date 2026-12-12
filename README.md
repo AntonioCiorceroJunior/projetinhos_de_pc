@@ -42,6 +42,10 @@ Todos os utilitários seguem quatro princípios:
 
 ---
 
+## Bingo Pro para macOS
+
+O [Bingo Pro](./bingo-pro/README.md) reúne sorteio 3D, narração em português, painel para segunda tela e conferência de cartelas pela câmera ou manualmente.
+
 ## Presets de áudio
 
 Os perfis **Vozes mais claras** e **Grave reforçado - Música** para o HyperX Cloud III S Wireless estão em [`hyperx-cloud-iii-s-eq/`](./hyperx-cloud-iii-s-eq/README.md).

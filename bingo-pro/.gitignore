@@ -1,0 +1,11 @@
+node_modules/
+dist/
+.venv/
+models/
+bin/
+public/audio/
+__pycache__/
+*.pyc
+.DS_Store
+*.log
+.env*
