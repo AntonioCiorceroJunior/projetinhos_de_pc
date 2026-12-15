@@ -22,6 +22,7 @@ const STARTUP_POLL_INTERVAL_MS = 250;
 let managedOllamaProcess: ChildProcess | null = null;
 let startOllamaInFlight: Promise<boolean> | null = null;
 let exitHookRegistered = false;
+let shuttingDownOllama = false;
 
 export interface OllamaStatusResult {
   available: boolean;
@@ -198,6 +199,9 @@ function resolveOllamaHostBind(baseUrl: string): string {
  * is strictly owned by this Node process and terminated by `stopManagedOllama()`.
  */
 export async function ensureManagedOllamaRunning(url?: string): Promise<boolean> {
+  if (shuttingDownOllama) {
+    return false;
+  }
   const validated = normalizeLocalOllamaUrl(url);
   if (!validated.ok) {
     return false;
@@ -228,6 +232,7 @@ export async function ensureManagedOllamaRunning(url?: string): Promise<boolean>
         const child = spawn(OLLAMA_BINARY_PATH, ['serve'], {
           cwd: PROJECT_ROOT,
           shell: false,
+          detached: true,
           stdio: 'ignore',
           env: {
             ...process.env,
@@ -236,6 +241,7 @@ export async function ensureManagedOllamaRunning(url?: string): Promise<boolean>
             OLLAMA_KEEP_ALIVE: '3m',
           },
         });
+        child.unref();
 
         managedOllamaProcess = child;
 
@@ -255,6 +261,9 @@ export async function ensureManagedOllamaRunning(url?: string): Promise<boolean>
 
       const deadline = Date.now() + STARTUP_WAIT_TIMEOUT_MS;
       while (Date.now() < deadline) {
+        if (shuttingDownOllama) {
+          return false;
+        }
         if (await isOllamaReachable(baseUrl, 700)) {
           return true;
         }
@@ -279,7 +288,8 @@ export async function ensureManagedOllamaRunning(url?: string): Promise<boolean>
  * Cleanly terminates the app-managed `ollama serve` child process (`SIGTERM`,
  * then `SIGKILL` fallback) so ZERO Ollama processes remain when the app closes.
  */
-export function stopManagedOllama(): void {
+export async function stopManagedOllama(): Promise<void> {
+  shuttingDownOllama = true;
   const proc = managedOllamaProcess;
   managedOllamaProcess = null;
   startOllamaInFlight = null;
@@ -287,22 +297,43 @@ export function stopManagedOllama(): void {
   if (!proc) return;
   if (proc.exitCode !== null || proc.killed) return;
 
-  try {
-    proc.kill('SIGTERM');
-  } catch {
-    return;
-  }
+  await new Promise<void>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      resolve();
+    };
 
-  const killTimer = setTimeout(() => {
-    if (proc.exitCode === null && !proc.killed) {
+    proc.once('exit', finish);
+
+    const killTarget = (sig: NodeJS.Signals) => {
       try {
-        proc.kill('SIGKILL');
+        if (proc.pid) {
+          process.kill(-proc.pid, sig);
+        } else {
+          proc.kill(sig);
+        }
       } catch {
-        // already exited
+        try {
+          proc.kill(sig);
+        } catch {
+          // already exited
+        }
       }
-    }
-  }, 1200);
-  killTimer.unref();
+    };
+
+    killTarget('SIGTERM');
+
+    const killTimer = setTimeout(() => {
+      if (proc.exitCode === null && !proc.killed) {
+        killTarget('SIGKILL');
+      }
+      setTimeout(finish, 120);
+    }, 1200);
+    killTimer.unref();
+  });
 }
 
 export async function checkOllamaStatus(url?: string): Promise<OllamaStatusResult> {

@@ -1,18 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
-NODE_BIN="$(command -v node)"
-APP_DIR="${1:-$PROJECT_DIR/dist/Bingo Pro.app}"
+PROJECT_DIR="/Users/a.ciorcero/bingo-pro"
+APP_DIR="/Users/a.ciorcero/Desktop/Bingo Pro.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
-ICON_SRC="$PROJECT_DIR/launcher/bingo.icns"
+ICON_SRC="/Users/a.ciorcero/bingo.icns"
 SWIFT_SRC="$PROJECT_DIR/launcher/BingoProApp.swift"
 BIN_OUT="$MACOS_DIR/BingoPro"
 
 echo "Building standalone native macOS application bundle at: $APP_DIR"
 
+rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 if [[ -f "$ICON_SRC" ]]; then
@@ -65,11 +65,8 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
 </plist>
 EOF
 
-/usr/bin/plutil -insert BingoProjectDirectory -string "$PROJECT_DIR" "$CONTENTS_DIR/Info.plist"
-/usr/bin/plutil -insert BingoNodePath -string "$NODE_BIN" "$CONTENTS_DIR/Info.plist"
-
-echo "Compiling native Swift macOS app (Dock + Menu Bar Tray + AVFoundation Offline Mic + WKWebView)..."
-swiftc -O -framework Cocoa -framework WebKit -framework AVFoundation "$SWIFT_SRC" -o "$BIN_OUT"
+echo "Compiling native Swift macOS app (Dock + Menu Bar Tray + CoreAudio + AVFoundation + WKWebView)..."
+swiftc -O -framework Cocoa -framework WebKit -framework AVFoundation -framework CoreAudio "$SWIFT_SRC" -o "$BIN_OUT"
 chmod +x "$BIN_OUT"
 
 # Ad-hoc code sign so macOS Privacy & Security (Microphone / Camera) cleanly tracks Bingo Pro.app

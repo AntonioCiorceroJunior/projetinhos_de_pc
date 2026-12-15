@@ -7,6 +7,7 @@ import {
   CheckCircle2,
   Grid3X3,
   Play,
+  QrCode,
   Sparkles,
   Trophy,
   User,
@@ -14,24 +15,43 @@ import {
   XCircle,
 } from 'lucide-react';
 import { audioEngine } from '../audio';
-import { BingoPatternId, COLUMN_COLORS, numberToLetter, PEDRA_COUNT_MAX } from '../types';
-import { PATTERN_MAP } from '../utils/patterns';
+import {
+  AnnouncementKey,
+  BingoPatternId,
+  COLUMN_COLORS,
+  GameMode,
+  IssuedCardBatch,
+  numberToLetter,
+  PEDRA_COUNT_MAX,
+  WinnerRecord,
+} from '../types';
+import {
+  formatActivePatternsSummary,
+  normalizeActivePatterns,
+} from '../utils/patterns';
 import { CameraCardScanner } from './CameraCardScanner';
+import { CardCodeVerifier } from './CardCodeVerifier';
 import { ManualPhysicalCardChecker } from './ManualPhysicalCardChecker';
 
 interface BingoOverlayProps {
   open: boolean;
   drawn: number[];
   patternId: BingoPatternId;
+  activePatterns?: BingoPatternId[];
   customPattern: boolean[][];
+  cardBatch?: IssuedCardBatch;
+  gameMode?: GameMode;
+  naLoucaTarget?: number;
   roundNumber?: number;
   currentPrizeIndex?: number;
   totalPrizes?: number;
   prizeConfirmed: boolean;
   onCardConfirmed?: () => void;
   onContinue: () => void;
+  onDismissKeepPlaying?: () => void;
   onConfirmPrizeAndContinue: () => void;
   onStartPedraForWinners: (winnerCount: number) => void;
+  onRecordWinner?: (input: Omit<WinnerRecord, 'id' | 'at'>) => void;
   tvMode?: boolean;
 }
 
@@ -42,7 +62,7 @@ type WizardStep =
   | 'multi_verify'
   | 'multi_summary';
 
-type InputMode = 'camera' | 'manual';
+type InputMode = 'code' | 'camera' | 'manual';
 type CardVerdict = 'valid' | 'invalid' | null;
 
 function clampParticipantCount(raw: string): number {
@@ -55,35 +75,68 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
   open,
   drawn,
   patternId,
+  activePatterns,
   customPattern,
+  cardBatch,
+  gameMode = 'normal',
+  naLoucaTarget = 5,
   roundNumber = 1,
   currentPrizeIndex = 1,
   totalPrizes = 1,
   prizeConfirmed,
   onCardConfirmed,
   onContinue,
+  onDismissKeepPlaying,
   onConfirmPrizeAndContinue,
   onStartPedraForWinners,
+  onRecordWinner,
   tvMode = false,
 }) => {
   const [step, setStep] = useState<WizardStep>('celebration');
-  const [inputMode, setInputMode] = useState<InputMode>('camera');
+  const [inputMode, setInputMode] = useState<InputMode>(cardBatch?.enabled ? 'code' : 'camera');
   const [multiCountText, setMultiCountText] = useState('2');
   const [multiCount, setMultiCount] = useState(2);
   const [cardIndex, setCardIndex] = useState(0);
   const [results, setResults] = useState<CardVerdict[]>([]);
+  const [winnerNameInput, setWinnerNameInput] = useState('');
+  const [winnerCardInput, setWinnerCardInput] = useState('');
 
   useEffect(() => {
     if (open) return;
     setStep('celebration');
-    setInputMode('camera');
+    setInputMode(cardBatch?.enabled ? 'code' : 'camera');
     setMultiCountText('2');
     setMultiCount(2);
     setCardIndex(0);
     setResults([]);
+    setWinnerNameInput('');
+    setWinnerCardInput('');
   }, [open]);
 
-  const patternDef = PATTERN_MAP[patternId];
+  useEffect(() => {
+    if (!open || !prizeConfirmed) return;
+    confetti({
+      particleCount: 140,
+      spread: 100,
+      origin: { y: 0.65 },
+      colors: ['#f7d066', '#fbbf24', '#1d74e8', '#2b9e4b', '#ffffff'],
+      zIndex: 2000,
+    });
+  }, [open, prizeConfirmed]);
+
+  const normalizedPatterns = useMemo(
+    () => normalizeActivePatterns(activePatterns, patternId),
+    [activePatterns, patternId]
+  );
+  const patternSummary = useMemo(
+    () =>
+      gameMode === 'na_louca'
+        ? `${naLoucaTarget} na Louca (qualquer posição)`
+        : gameMode === 'pe_frio'
+          ? 'Pé Frio (0 acertos)'
+          : formatActivePatternsSummary(normalizedPatterns),
+    [gameMode, naLoucaTarget, normalizedPatterns]
+  );
   const drawnCount = drawn.length;
   const lastNumber = drawnCount > 0 ? drawn[drawnCount - 1] : null;
   const lastLetter = lastNumber !== null ? numberToLetter(lastNumber) : null;
@@ -105,7 +158,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
 
   const handleStartSingleVerify = () => {
     audioEngine.playClick();
-    setInputMode('camera');
+    setInputMode(cardBatch?.enabled ? 'code' : 'camera');
     setStep('single_verify');
   };
 
@@ -121,7 +174,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
     setMultiCount(count);
     setCardIndex(0);
     setResults(Array<CardVerdict>(count).fill(null));
-    setInputMode('camera');
+    setInputMode(cardBatch?.enabled ? 'code' : 'camera');
     setStep('multi_verify');
   };
 
@@ -159,20 +212,29 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
 
   const handleFalseAlarm = () => {
     audioEngine.playClick();
+    void audioEngine.speakAnnouncement('prize_not_won').catch(() => {});
     onContinue();
+  };
+
+  const handleDismissAfterMultiWinners = () => {
+    audioEngine.playClick();
+    (onDismissKeepPlaying ?? onContinue)();
   };
 
   const handleConfirmedCard = () => {
     onCardConfirmed?.();
     audioEngine.playBingoFanfare();
-    void audioEngine.speakText(winnerMessage).catch(() => {});
-    confetti({
-      particleCount: 140,
-      spread: 100,
-      origin: { y: 0.65 },
-      colors: ['#f7d066', '#fbbf24', '#1d74e8', '#2b9e4b', '#ffffff'],
-      zIndex: 2000,
-    });
+    let key: AnnouncementKey | null = null;
+    if (totalPrizes <= 1) {
+      key = 'prize_won_unico';
+    } else if (currentPrizeIndex >= 1 && currentPrizeIndex <= 10) {
+      key = `prize_won_${String(currentPrizeIndex).padStart(2, '0')}` as AnnouncementKey;
+    }
+    if (key) {
+      void audioEngine.speakAnnouncement(key).catch(() => {});
+    } else {
+      void audioEngine.speakText(winnerMessage).catch(() => {});
+    }
   };
 
   const handleStartPedraClick = () => {
@@ -181,13 +243,49 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
   };
 
   if (prizeConfirmed) {
+    const handleFinishPrize = () => {
+      if (onRecordWinner && winnerNameInput.trim()) {
+        onRecordWinner({
+          roundNumber,
+          prizeIndex: currentPrizeIndex,
+          prizeTitle: prizeShortLabel,
+          winnerName: winnerNameInput.trim(),
+          ...(winnerCardInput.trim() ? { cardCode: winnerCardInput.trim() } : {}),
+          patternSummary,
+          ballsCount: drawnCount,
+        });
+      }
+      onConfirmPrizeAndContinue();
+    };
+
     return (
       <div className="fullscreen-overlay bingo-overlay" role="dialog" aria-modal="true" aria-label="Prêmio confirmado">
         <div className="bingo-stage">
           <div className="bingo-trophy-badge"><Trophy size={48} /></div>
           <h1>{winnerMessage}</h1>
           <p className="bingo-subtitle">Rodada {roundNumber}</p>
-          {!tvMode && <button type="button" className="primary-gold-btn primary-gold-btn--lg" onClick={onConfirmPrizeAndContinue}>
+          {!tvMode && onRecordWinner && (
+            <div className="bingo-winner-capture">
+              <input
+                type="text"
+                className="studio-input"
+                maxLength={80}
+                value={winnerNameInput}
+                onChange={(e) => setWinnerNameInput(e.target.value)}
+                placeholder="Nome do ganhador para o Mural (opcional)"
+              />
+              <input
+                type="text"
+                className="studio-input"
+                maxLength={24}
+                style={{ width: 150 }}
+                value={winnerCardInput}
+                onChange={(e) => setWinnerCardInput(e.target.value)}
+                placeholder="Cartela # (opc.)"
+              />
+            </div>
+          )}
+          {!tvMode && <button type="button" className="primary-gold-btn primary-gold-btn--lg" onClick={handleFinishPrize}>
             <ArrowRight size={18} />
             <span>{hasMorePrizes ? `Continuar para o Prêmio ${currentPrizeIndex + 1}` : 'Configurar próxima rodada'}</span>
           </button>}
@@ -215,7 +313,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
           </div>
 
           <span className="bingo-event-kicker">
-            Rodada {roundNumber} • {patternDef?.name ?? 'BINGO'}
+            Rodada {roundNumber} • {patternSummary}
           </span>
 
           <h1 className="bingo-hero-title">
@@ -300,7 +398,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
           </div>
 
           <span className="bingo-event-kicker">
-            Rodada {roundNumber} • Padrão ativo: {patternDef?.name ?? 'Cartela Cheia'}
+            Rodada {roundNumber} • Padrão ativo: {patternSummary}
           </span>
 
           <h1 className="bingo-hero-title" style={{ marginBottom: 10 }}>
@@ -478,7 +576,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
               <div>
                 <h2>Conferir Cartela Física — {prizeShortLabel}</h2>
                 <span>
-                  Rodada {roundNumber} • Padrão: <strong>{patternDef?.shortName ?? 'Cartela Cheia'}</strong> • {drawnCount}{' '}
+                  Rodada {roundNumber} • Padrão: <strong>{patternSummary}</strong> • {drawnCount}{' '}
                   {drawnCount === 1 ? 'bola sorteada' : 'bolas sorteadas'}
                 </span>
               </div>
@@ -500,6 +598,19 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={inputMode === 'code'}
+                  className={`modal-tab-btn ${inputMode === 'code' ? 'is-active' : ''}`}
+                  onClick={() => {
+                    audioEngine.playClick();
+                    setInputMode('code');
+                  }}
+                >
+                  <QrCode size={15} />
+                  <span>⚡ ID / QR Code</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={inputMode === 'camera'}
                   className={`modal-tab-btn ${inputMode === 'camera' ? 'is-active' : ''}`}
                   onClick={() => {
@@ -508,7 +619,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
                   }}
                 >
                   <Camera size={15} />
-                  <span>📷 Câmera (IA Offline)</span>
+                  <span>📷 Câmera (OCR)</span>
                 </button>
                 <button
                   type="button"
@@ -550,20 +661,43 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
               border: '1px solid var(--border-subtle)',
             }}
           >
-            {inputMode === 'camera' ? (
+            {inputMode === 'code' ? (
+              <CardCodeVerifier
+                key="single-code"
+                drawn={drawn}
+                patternId={normalizedPatterns[0]}
+                activePatterns={normalizedPatterns}
+                customPattern={customPattern}
+                defaultSeed={cardBatch?.seed || 'BINGO-2026'}
+                cardsPerCombo={cardBatch?.cardsPerCombo ?? 1}
+                batchStartId={cardBatch?.startId ?? 1}
+                gameMode={gameMode}
+                naLoucaTarget={naLoucaTarget}
+                onVerdict={(verdict) => {
+                  if (verdict === 'valid') handleConfirmedCard();
+                  else handleFalseAlarm();
+                }}
+              />
+            ) : inputMode === 'camera' ? (
               <CameraCardScanner
                 key="single-camera"
                 onOpenManual={() => setInputMode('manual')}
                 drawn={drawn}
-                patternId={patternId}
+                patternId={normalizedPatterns[0]}
+                activePatterns={normalizedPatterns}
                 customPattern={customPattern}
+                gameMode={gameMode}
+                naLoucaTarget={naLoucaTarget}
               />
             ) : (
               <ManualPhysicalCardChecker
                 key="single-manual"
                 drawn={drawn}
-                patternId={patternId}
+                patternId={normalizedPatterns[0]}
+                activePatterns={normalizedPatterns}
                 customPattern={customPattern}
+                gameMode={gameMode}
+                naLoucaTarget={naLoucaTarget}
               />
             )}
           </div>
@@ -615,7 +749,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
               <div>
                 <h2>Conferência Múltipla</h2>
                 <span>
-                  Padrão: <strong>{patternDef?.shortName ?? 'Cartela Cheia'}</strong> • Conferência
+                  Padrão: <strong>{patternSummary}</strong> • Conferência
                   sequencial antes da Pedra Maior
                 </span>
               </div>
@@ -768,7 +902,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
                   Conferindo Cartela {cardIndex + 1} de {multiCount}
                 </h2>
                 <span>
-                  Padrão: <strong>{patternDef?.shortName ?? 'Cartela Cheia'}</strong> •{' '}
+                  Padrão: <strong>{patternSummary}</strong> •{' '}
                   {verifiedCardsCount}/{multiCount} conferidas • {validCardsCount}{' '}
                   {validCardsCount === 1 ? 'válida' : 'válidas'}
                 </span>
@@ -791,6 +925,19 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
                 <button
                   type="button"
                   role="tab"
+                  aria-selected={inputMode === 'code'}
+                  className={`modal-tab-btn ${inputMode === 'code' ? 'is-active' : ''}`}
+                  onClick={() => {
+                    audioEngine.playClick();
+                    setInputMode('code');
+                  }}
+                >
+                  <QrCode size={15} />
+                  <span>⚡ ID / QR Code</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
                   aria-selected={inputMode === 'camera'}
                   className={`modal-tab-btn ${inputMode === 'camera' ? 'is-active' : ''}`}
                   onClick={() => {
@@ -799,7 +946,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
                   }}
                 >
                   <Camera size={15} />
-                  <span>📷 Câmera (IA Offline)</span>
+                  <span>📷 Câmera (OCR)</span>
                 </button>
                 <button
                   type="button"
@@ -936,20 +1083,40 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
               border: '1px solid var(--border-subtle)',
             }}
           >
-            {inputMode === 'camera' ? (
+            {inputMode === 'code' ? (
+              <CardCodeVerifier
+                key={`multi-${cardIndex}-code`}
+                drawn={drawn}
+                patternId={normalizedPatterns[0]}
+                activePatterns={normalizedPatterns}
+                customPattern={customPattern}
+                defaultSeed={cardBatch?.seed || 'BINGO-2026'}
+                cardsPerCombo={cardBatch?.cardsPerCombo ?? 1}
+                batchStartId={cardBatch?.startId ?? 1}
+                gameMode={gameMode}
+                naLoucaTarget={naLoucaTarget}
+                onVerdict={(verdict) => handleCardDecision(verdict)}
+              />
+            ) : inputMode === 'camera' ? (
               <CameraCardScanner
                 onOpenManual={() => setInputMode('manual')}
                 key={`multi-${cardIndex}-camera`}
                 drawn={drawn}
-                patternId={patternId}
+                patternId={normalizedPatterns[0]}
+                activePatterns={normalizedPatterns}
                 customPattern={customPattern}
+                gameMode={gameMode}
+                naLoucaTarget={naLoucaTarget}
               />
             ) : (
               <ManualPhysicalCardChecker
                 key={`multi-${cardIndex}-manual`}
                 drawn={drawn}
-                patternId={patternId}
+                patternId={normalizedPatterns[0]}
+                activePatterns={normalizedPatterns}
                 customPattern={customPattern}
+                gameMode={gameMode}
+                naLoucaTarget={naLoucaTarget}
               />
             )}
           </div>
@@ -1040,7 +1207,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
             <div>
               <h2>Resultado da Conferência ({multiCount} Cartelas)</h2>
               <span>
-                Padrão: <strong>{patternDef?.shortName ?? 'Cartela Cheia'}</strong> •{' '}
+                Padrão: <strong>{patternSummary}</strong> •{' '}
                 {validCardsCount} {validCardsCount === 1 ? 'cartela válida' : 'cartelas válidas'}
               </span>
             </div>
@@ -1157,7 +1324,7 @@ export const BingoOverlay: React.FC<BingoOverlayProps> = ({
                     <span>Cadastrar os {validCardsCount} Nomes para Pedra Maior</span>
                     <ArrowRight size={18} />
                   </button>
-                  <button type="button" className="ghost-btn" onClick={handleFalseAlarm}>
+                  <button type="button" className="ghost-btn" onClick={handleDismissAfterMultiWinners}>
                     <Play size={16} />
                     <span>Continuar Jogo</span>
                   </button>

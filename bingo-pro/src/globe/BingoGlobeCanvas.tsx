@@ -54,7 +54,7 @@ function GlobeFallbackView({
       style={{
         width: '100%',
         height: '100%',
-        minHeight: 240,
+        minHeight: 190,
         display: 'flex',
         flexDirection: 'column',
         alignItems: 'center',
@@ -62,9 +62,9 @@ function GlobeFallbackView({
         gap: 14,
         borderRadius: 16,
         background:
-          'radial-gradient(circle at 50% 42%, rgba(30, 41, 59, 0.85), rgba(15, 23, 42, 0.96))',
-        border: '1px solid rgba(148, 163, 184, 0.18)',
-        color: '#e2e8f0',
+          'radial-gradient(circle at 50% 42%, rgba(16, 74, 45, 0.72), rgba(5, 22, 13, 0.96))',
+        border: '1px solid rgba(244, 201, 102, 0.25)',
+        color: '#fefce8',
         padding: 20,
         textAlign: 'center',
       }}
@@ -137,6 +137,7 @@ function BingoGlobeCanvasInner({
   onSpinIntensity,
   onRevealComplete,
   compact = false,
+  paused = false,
 }: BingoGlobeProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const engineRef = useRef<BingoGlobeEngine | null>(null);
@@ -212,6 +213,11 @@ function BingoGlobeCanvasInner({
     engineRef.current?.setCompact(compact);
   }, [compact]);
 
+  // Pause RAF & Rapier when covered by fullscreen overlays
+  useEffect(() => {
+    engineRef.current?.setPaused(paused);
+  }, [paused]);
+
   // Sync interior remaining balls
   useEffect(() => {
     engineRef.current?.setRemainingNumbers(remainingNumbers);
@@ -251,7 +257,7 @@ function BingoGlobeCanvasInner({
         position: 'relative',
         width: '100%',
         height: '100%',
-        minHeight: compact ? 220 : 320,
+        minHeight: compact ? 160 : 190,
         overflow: 'hidden',
         userSelect: 'none',
         touchAction: 'manipulation',
@@ -286,23 +292,17 @@ function BingoGlobeCanvasInner({
           }}
         >
           <div
+            className="bingo-globe-pulse-ring"
             style={{
               width: compact ? 132 : 196,
               height: compact ? 132 : 196,
               borderRadius: '50%',
               background:
-                'radial-gradient(circle at 35% 30%, rgba(251, 191, 36, 0.22), rgba(148, 163, 184, 0.08) 58%, rgba(15, 23, 42, 0.02) 100%)',
+                'radial-gradient(circle at 35% 30%, rgba(251, 191, 36, 0.22), rgba(16, 74, 45, 0.14) 58%, rgba(5, 22, 13, 0.02) 100%)',
               border: '2px solid rgba(251, 191, 36, 0.28)',
               boxShadow: 'inset 0 0 32px rgba(251, 191, 36, 0.12)',
-              animation: 'bingoGlobePulse 1.35s ease-in-out infinite',
             }}
           />
-          <style>{`
-            @keyframes bingoGlobePulse {
-              0%, 100% { transform: scale(0.96); opacity: 0.55; }
-              50% { transform: scale(1.03); opacity: 0.92; }
-            }
-          `}</style>
         </div>
       )}
     </div>

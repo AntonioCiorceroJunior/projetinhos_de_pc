@@ -6,11 +6,14 @@ import {
   CheckCircle2,
   Crown,
   Dices,
+  Minus,
+  Plus,
   RotateCcw,
   Shuffle,
   Sparkles,
   Swords,
   Trophy,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -45,6 +48,8 @@ interface PedraMaiorOverlayProps {
   onSetCountText: (text: string) => void;
   onConfirmCount: () => void;
   onSetName: (index: number, value: string) => void;
+  onAddParticipant?: (name?: string) => void;
+  onRemoveParticipant?: (index: number) => void;
   onShuffleOrder: () => void;
   onReshuffleOrder: () => void;
   onStartDrawPhase: () => void;
@@ -77,6 +82,8 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
   onSetCountText,
   onConfirmCount,
   onSetName,
+  onAddParticipant,
+  onRemoveParticipant,
   onShuffleOrder,
   onReshuffleOrder,
   onStartDrawPhase,
@@ -89,6 +96,8 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
 }) => {
   const [isShuffling, setIsShuffling] = useState(false);
   const [shuffleTick, setShuffleTick] = useState(0);
+  const [addingInline, setAddingInline] = useState(false);
+  const [inlineName, setInlineName] = useState('');
 
   const nameInputRefs = useRef<Array<HTMLInputElement | null>>([]);
   const shuffleIntervalRef = useRef<number | null>(null);
@@ -128,6 +137,8 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
       prevStepRef.current = null;
       clearShuffleTimers();
       setIsShuffling(false);
+      setAddingInline(false);
+      setInlineName('');
       return;
     }
 
@@ -209,7 +220,6 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
 
   const handleReshuffleClick = useCallback(() => {
     if (tvMode) return;
-    audioEngine.playClick();
     onReshuffleOrder();
     triggerShuffleAnimation();
   }, [tvMode, onReshuffleOrder, triggerShuffleAnimation]);
@@ -221,7 +231,7 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
     const n = names.length;
     const offset = shuffleTick % n;
     return names.map((_, idx) => {
-      const srcIdx = (idx * 3 + offset) % n;
+      const srcIdx = (idx + offset) % n;
       return names[srcIdx];
     });
   }, [pedra.names, isShuffling, shuffleTick]);
@@ -329,25 +339,62 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
               <p>Escolha entre 2 e {PEDRA_COUNT_MAX} participantes para disputar a Pedra Maior.</p>
 
               <div className="pedra-count-input-row">
-                <input
-                  type="number"
-                  min={2}
-                  max={PEDRA_COUNT_MAX}
-                  className="pedra-count-input"
-                  value={pedra.count_text}
-                  onChange={(e) => onSetCountText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') onConfirmCount();
-                  }}
-                  aria-label="Quantidade de participantes"
-                />
+                <div className="pedra-count-stepper">
+                  {!tvMode && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => {
+                        const cur = parseInt(pedra.count_text, 10);
+                        const next = Math.max(2, (Number.isNaN(cur) ? 2 : cur) - 1);
+                        onSetCountText(String(next));
+                      }}
+                      aria-label="Diminuir participantes"
+                    >
+                      <Minus size={18} />
+                    </button>
+                  )}
+                  <input
+                    type="number"
+                    min={2}
+                    max={PEDRA_COUNT_MAX}
+                    className="pedra-count-input"
+                    value={pedra.count_text}
+                    disabled={tvMode}
+                    readOnly={tvMode}
+                    onChange={(e) => {
+                      if (!tvMode) onSetCountText(e.target.value);
+                    }}
+                    onKeyDown={(e) => {
+                      if (!tvMode && e.key === 'Enter') onConfirmCount();
+                    }}
+                    aria-label="Quantidade de participantes"
+                  />
+                  {!tvMode && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      onClick={() => {
+                        const cur = parseInt(pedra.count_text, 10);
+                        const next = Math.min(PEDRA_COUNT_MAX, (Number.isNaN(cur) ? 2 : cur) + 1);
+                        onSetCountText(String(next));
+                      }}
+                      aria-label="Aumentar participantes"
+                    >
+                      <Plus size={18} />
+                    </button>
+                  )}
+                </div>
                 <div className="pedra-quick-counts">
                   {[2, 3, 4, 5, 6, 8, 10].map((n) => (
                     <button
                       key={n}
                       type="button"
+                      disabled={tvMode}
                       className={`quick-num-chip ${pedra.count_text === String(n) ? 'is-active' : ''}`}
-                      onClick={() => onSetCountText(String(n))}
+                      onClick={() => {
+                        if (!tvMode) onSetCountText(String(n));
+                      }}
                     >
                       {n}
                     </button>
@@ -391,7 +438,6 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
                         if (tvMode || e.key !== 'Enter') return;
                         e.preventDefault();
                         if (isLast) {
-                          audioEngine.playClick();
                           onShuffleOrder();
                         } else {
                           nameInputRefs.current[idx + 1]?.focus();
@@ -400,18 +446,46 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
                       }}
                       disabled={tvMode}
                     />
+                    {!tvMode && onRemoveParticipant && pedra.names.length > 2 && (
+                      <button
+                        type="button"
+                        className="pedra-name-remove-btn"
+                        onClick={() => onRemoveParticipant(idx)}
+                        title={`Remover Participante ${idx + 1}`}
+                        aria-label={`Remover Participante ${idx + 1}`}
+                      >
+                        <X size={14} />
+                      </button>
+                    )}
                   </label>
                 );
               })}
             </div>
 
             {!tvMode && (
-              <div className="pedra-names-footer">
+              <div className="pedra-names-footer" style={{ gap: 10, flexWrap: 'wrap' }}>
+                {onAddParticipant && (
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    disabled={pedra.names.length >= PEDRA_COUNT_MAX}
+                    onClick={() => {
+                      const nextIdx = pedra.names.length;
+                      onAddParticipant('');
+                      window.setTimeout(() => {
+                        nameInputRefs.current[nextIdx]?.focus();
+                      }, 40);
+                    }}
+                    title="Adicionar mais um ganhador na Pedra Maior"
+                  >
+                    <UserPlus size={16} />
+                    <span>+ Adicionar Ganhador ({pedra.names.length}/{PEDRA_COUNT_MAX})</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="primary-gold-btn primary-gold-btn--lg"
                   onClick={() => {
-                    audioEngine.playClick();
                     onShuffleOrder();
                   }}
                 >
@@ -583,7 +657,6 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
                     className="ghost-btn"
                     disabled={isShuffling}
                     onClick={() => {
-                      audioEngine.playClick();
                       onGoBack();
                     }}
                   >
@@ -600,6 +673,18 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
                     <Shuffle size={16} />
                     <span>🎲 Reembaralhar</span>
                   </button>
+
+                  {onAddParticipant && (
+                    <button
+                      type="button"
+                      className="ghost-btn"
+                      disabled={isShuffling || pedra.names.length >= PEDRA_COUNT_MAX}
+                      onClick={() => onAddParticipant()}
+                    >
+                      <UserPlus size={16} />
+                      <span>+ Adicionar Ganhador</span>
+                    </button>
+                  )}
                 </div>
 
                 <button
@@ -607,7 +692,6 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
                   className="primary-gold-btn primary-gold-btn--lg"
                   disabled={isShuffling}
                   onClick={() => {
-                    audioEngine.playClick();
                     onStartDrawPhase();
                   }}
                 >
@@ -765,15 +849,56 @@ export const PedraMaiorOverlay: React.FC<PedraMaiorOverlayProps> = ({
 
             {/* Right: Scrollable Participant Standings (handles up to 30 cleanly) */}
             <aside className="pedra-list-col" aria-label="Placar de Participantes">
-              <div className="pedra-list-head">
+              <div className="pedra-list-head" style={{ gap: 8, flexWrap: 'wrap' }}>
                 <strong>Ordem & Placar ({status.activeIndices.length})</strong>
-                {status.highestNumber !== null && (
-                  <span className="pedra-leader-pill">
-                    <Crown size={14} /> Maior: {numberToLetter(status.highestNumber)}-
-                    {String(status.highestNumber).padStart(2, '0')}
-                  </span>
-                )}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  {!tvMode && onAddParticipant && pedra.names.length < PEDRA_COUNT_MAX && (
+                    <button
+                      type="button"
+                      className="ghost-btn ghost-btn--sm"
+                      disabled={isDrawing}
+                      onClick={() => setAddingInline((v) => !v)}
+                      title="Incluir mais um ganhador neste desempate"
+                    >
+                      <UserPlus size={14} />
+                      <span>+ Ganhador</span>
+                    </button>
+                  )}
+                  {status.highestNumber !== null && (
+                    <span className="pedra-leader-pill">
+                      <Crown size={14} /> Maior: {numberToLetter(status.highestNumber)}-
+                      {String(status.highestNumber).padStart(2, '0')}
+                    </span>
+                  )}
+                </div>
               </div>
+
+              {!tvMode && addingInline && onAddParticipant && (
+                <form
+                  className="pedra-inline-add"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (isDrawing) return;
+                    onAddParticipant(inlineName);
+                    setInlineName('');
+                    setAddingInline(false);
+                  }}
+                >
+                  <input
+                    type="text"
+                    className="studio-input"
+                    maxLength={32}
+                    autoFocus
+                    value={inlineName}
+                    onChange={(e) => setInlineName(e.target.value)}
+                    placeholder={`Nome do #${pedra.names.length + 1} (opcional)`}
+                  />
+                  <button type="submit" className="primary-gold-btn" style={{ padding: '7px 12px' }}>
+                    <Plus size={15} />
+                    <span>Incluir</span>
+                  </button>
+                </form>
+              )}
 
               <div className="pedra-participants-scroll">
                 {pedra.names.map((name, idx) => {

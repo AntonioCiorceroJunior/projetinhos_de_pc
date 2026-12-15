@@ -1,8 +1,9 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
   ClipboardPaste,
+  Flame,
   RotateCcw,
   Star,
 } from 'lucide-react';
@@ -11,16 +12,20 @@ import {
   BingoPatternId,
   COLUMN_COLORS,
   COLUMN_RANGES,
+  GameMode,
   numberToLetter,
   TOTAL_NUMBERS,
 } from '../types';
-import { checkPatternWin } from '../utils/patterns';
+import { checkMultiPatternWin, evaluateNaLoucaCard, normalizeActivePatterns } from '../utils/patterns';
 import { DrawnNumberBoard } from './DrawnNumberBoard';
 
 interface ManualPhysicalCardCheckerProps {
   drawn: number[];
   patternId: BingoPatternId;
+  activePatterns?: BingoPatternId[];
   customPattern: boolean[][];
+  gameMode?: GameMode;
+  naLoucaTarget?: number;
 }
 
 function createEmptyDrafts(freeCenter = true): string[][] {
@@ -40,7 +45,10 @@ for (let r = 0; r < 5; r += 1) {
 export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps> = ({
   drawn,
   patternId,
+  activePatterns,
   customPattern,
+  gameMode = 'normal',
+  naLoucaTarget = 5,
 }) => {
   const [drafts, setDrafts] = useState<string[][]>(() => createEmptyDrafts());
   const [freeCenter, setFreeCenter] = useState(true);
@@ -49,6 +57,15 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
   const [pasteText, setPasteText] = useState('');
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
   const inputRefs = useRef<Record<string, HTMLInputElement | null>>({});
+  const pasteTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (pasteTimerRef.current !== null) {
+        window.clearTimeout(pasteTimerRef.current);
+      }
+    };
+  }, []);
 
   const focusCell = (r: number, c: number) => {
     inputRefs.current[`${r}-${c}`]?.focus();
@@ -126,7 +143,11 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
     const placed = editableCells.filter(([r, c]) => next[r][c]).length;
     setDrafts(next);
     setPasteNotice(placed > 0 ? `${placed} números preenchidos` : 'Nenhum número válido (1–75)');
-    window.setTimeout(() => setPasteNotice(null), 2400);
+    if (pasteTimerRef.current !== null) window.clearTimeout(pasteTimerRef.current);
+    pasteTimerRef.current = window.setTimeout(() => {
+      setPasteNotice(null);
+      pasteTimerRef.current = null;
+    }, 2400);
   };
 
   const handleClear = () => {
@@ -135,6 +156,11 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
     setPasteNotice(null);
     focusCell(0, 0);
   };
+
+  const normalizedPatterns = useMemo(
+    () => normalizeActivePatterns(activePatterns, patternId),
+    [activePatterns, patternId]
+  );
 
   const verification = useMemo(() => {
     const drawnSet = new Set(drawn);
@@ -151,16 +177,28 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
       })
     );
 
+    const isCellValid = (r: number, c: number, val: number | null): boolean => {
+      if (val === null || val <= 0) return false;
+      const [min, max] = COLUMN_RANGES[BINGO_LETTERS[c]];
+      const inRange = !standardColumns || (val >= min && val <= max);
+      return inRange && counts.get(val) === 1;
+    };
+
     let filledCount = 0;
     let matchedCount = 0;
+    let invalidCellCount = 0;
     const matchedCells: boolean[][] = Array.from({ length: 5 }, (_, r) =>
       Array.from({ length: 5 }, (_, c) => {
         if (freeCenter && r === 2 && c === 2) return true;
+        const raw = drafts[r][c];
         const val = grid[r][c];
-        if (val !== null) {
+        if (raw) {
           filledCount += 1;
-          const [min, max] = COLUMN_RANGES[BINGO_LETTERS[c]];
-          if ((!standardColumns || (val >= min && val <= max)) && counts.get(val) === 1 && drawnSet.has(val)) {
+          if (!isCellValid(r, c, val)) {
+            invalidCellCount += 1;
+            return false;
+          }
+          if (val !== null && drawnSet.has(val)) {
             matchedCount += 1;
             return true;
           }
@@ -169,30 +207,76 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
       })
     );
 
-    const check = checkPatternWin(matchedCells, patternId, customPattern, freeCenter);
+    if (gameMode === 'na_louca') {
+      const nl = evaluateNaLoucaCard(matchedCells, naLoucaTarget, freeCenter);
+      return {
+        grid,
+        counts,
+        matchedCells,
+        winningCellMask: nl.winningCellMask,
+        matchedPatterns: nl.isWinner
+          ? [{ patternId: 'full_card' as BingoPatternId, variantLabel: nl.description }]
+          : [],
+        nearMisses: [] as Array<{ patternId: BingoPatternId; variantLabel: string; ballLabel: string }>,
+        filledCount,
+        matchedCount,
+        invalidCellCount,
+        isWinner: nl.isWinner,
+        description: nl.description,
+        missingCount: nl.remainingNeeded,
+        missingNumbers: [] as number[],
+        emptyMissing: 0,
+        invalidMissing: 0,
+      };
+    }
+
+    const check = checkMultiPatternWin(matchedCells, normalizedPatterns, customPattern, freeCenter);
     const missingNumbers: number[] = [];
     let emptyMissing = 0;
+    let invalidMissing = 0;
 
-    for (const [r, c] of check.missingCells) {
+    for (const [r, c] of check.bestMissingCells) {
+      const raw = drafts[r][c];
       const val = grid[r][c];
-      if (val !== null && val > 0) missingNumbers.push(val);
-      else emptyMissing += 1;
+      if (!raw) {
+        emptyMissing += 1;
+      } else if (isCellValid(r, c, val) && val !== null) {
+        missingNumbers.push(val);
+      } else {
+        invalidMissing += 1;
+      }
     }
     missingNumbers.sort((a, b) => a - b);
+
+    const nearMissSummary = check.nearMisses
+      .map((nm) => {
+        const [mr, mc] = nm.missingCells[0];
+        const val = grid[mr][mc];
+        const label =
+          val !== null && isCellValid(mr, mc, val)
+            ? `${numberToLetter(val)}-${String(val).padStart(2, '0')}`
+            : 'célula pendente';
+        return { ...nm, ballLabel: label };
+      });
 
     return {
       grid,
       counts,
       matchedCells,
+      winningCellMask: check.winningCellMask,
+      matchedPatterns: check.matchedPatterns,
+      nearMisses: nearMissSummary,
       filledCount,
       matchedCount,
+      invalidCellCount,
       isWinner: check.isWinner,
-      description: check.description,
-      missingCount: check.missingCells.length,
+      description: check.primaryDescription,
+      missingCount: check.bestMissingCount,
       missingNumbers: Array.from(new Set(missingNumbers)),
       emptyMissing,
+      invalidMissing,
     };
-  }, [drafts, drawn, patternId, customPattern, freeCenter, standardColumns]);
+  }, [drafts, drawn, normalizedPatterns, customPattern, freeCenter, standardColumns, gameMode, naLoucaTarget]);
 
   return (
     <div className="manual-review">
@@ -244,6 +328,7 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
 
                     const val = verification.grid[r][c];
                     const matched = verification.matchedCells[r][c];
+                    const inWinPattern = verification.winningCellMask[r]?.[c] ?? false;
                     const letter = BINGO_LETTERS[c];
                     const [minCol, maxCol] = COLUMN_RANGES[letter];
                     const outOfRange = standardColumns && val !== null && (val < minCol || val > maxCol);
@@ -257,6 +342,7 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
                           'bingo-card-cell',
                           'manual-input-cell',
                           matched ? 'is-matched' : '',
+                          inWinPattern ? 'is-winning-cell' : '',
                           outOfRange || isDup || invalidText ? 'is-low-conf' : '',
                         ]
                           .filter(Boolean)
@@ -331,8 +417,8 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
                   </strong>
                   <span>
                     {verification.isWinner
-                      ? `Padrão: ${verification.description}`
-                      : `${verification.matchedCount} acertos • ${verification.description}`}
+                      ? `Padrões batidos: ${verification.description}`
+                      : `${verification.matchedCount} acertos • Mais próximo: ${verification.description}`}
                   </span>
                 </div>
               </div>
@@ -342,9 +428,37 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
               </div>
             )}
 
+            {verification.isWinner && verification.matchedPatterns.length > 0 && (
+              <div className="matched-patterns-chips">
+                {verification.matchedPatterns.map((mp) => (
+                  <span key={`${mp.patternId}-${mp.variantLabel}`} className="matched-pattern-chip">
+                    ✅ {mp.variantLabel}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            {!verification.isWinner && verification.nearMisses.length > 0 && (
+              <div className="near-miss-box">
+                <div className="near-miss-head">
+                  <Flame size={15} />
+                  <strong>POR 1 BOLA!</strong>
+                </div>
+                <div className="near-miss-list">
+                  {verification.nearMisses.slice(0, 6).map((nm) => (
+                    <span key={`${nm.patternId}-${nm.variantLabel}`} className="near-miss-chip">
+                      Falta <strong>{nm.ballLabel}</strong> ({nm.variantLabel})
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
             {verification.filledCount > 0 &&
               !verification.isWinner &&
-              (verification.missingNumbers.length > 0 || verification.emptyMissing > 0) && (
+              (verification.missingNumbers.length > 0 ||
+                verification.emptyMissing > 0 ||
+                verification.invalidMissing > 0) && (
                 <div className="missing-numbers-box">
                   <span className="missing-numbers-label">Faltam ({verification.description}):</span>
                   <div className="missing-numbers-list">
@@ -356,6 +470,11 @@ export const ManualPhysicalCardChecker: React.FC<ManualPhysicalCardCheckerProps>
                     {verification.emptyMissing > 0 && (
                       <span className="missing-num-pill missing-num-pill--amber">
                         +{verification.emptyMissing} em branco
+                      </span>
+                    )}
+                    {verification.invalidMissing > 0 && (
+                      <span className="missing-num-pill missing-num-pill--amber">
+                        +{verification.invalidMissing} inválida(s)/repetida(s)
                       </span>
                     )}
                   </div>

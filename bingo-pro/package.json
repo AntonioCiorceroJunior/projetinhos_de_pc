@@ -9,7 +9,8 @@
     "build": "vite build",
     "server": "tsx server/index.ts",
     "start": "tsx server/index.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test server/cardLayout.test.ts server/patterns.test.ts server/stageFeatures.test.ts server/cardsAndThermometer.test.ts server/gameModesAndMiniGames.test.ts server/eventManagement.test.ts"
   },
   "keywords": [],
   "author": "",
@@ -19,7 +20,9 @@
     "canvas-confetti": "^1.9.4",
     "express": "^5.3.0",
     "jspdf": "^4.2.1",
+    "jsqr": "^1.4.0",
     "lucide-react": "^1.91.0",
+    "qrcode": "^1.5.4",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "three": "^0.187.0",
@@ -28,6 +31,7 @@
   "devDependencies": {
     "@types/canvas-confetti": "^1.9.0",
     "@types/express": "^5.0.6",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@types/three": "^0.187.0",

@@ -4,6 +4,7 @@ import {
   type AnnouncementKey,
   type VoiceId,
 } from '../types';
+import type { SoundSynthesizer } from './SoundSynthesizer';
 
 const ANNOUNCEMENT_TEXTS_PT: Record<AnnouncementKey, string> = {
   bingo: 'Bingo! Atenção, temos um possível ganhador! Vamos conferir a cartela!',
@@ -11,6 +12,18 @@ const ANNOUNCEMENT_TEXTS_PT: Record<AnnouncementKey, string> = {
   pedra_winner: 'Atenção! Temos o grande vencedor da Pedra Maior! Parabéns!',
   game_over: 'Atenção! Todas as setenta e cinco pedras foram sorteadas. Fim de jogo!',
   welcome: 'Bem-vindos ao Bingo! Preparem suas cartelas, o sorteio vai começar!',
+  prize_not_won: 'Esta cartela ainda não completou o prêmio. O sorteio continua!',
+  prize_won_unico: 'Cartela conferida e validada! Temos o grande ganhador da rodada!',
+  prize_won_01: 'Primeiro prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_02: 'Segundo prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_03: 'Terceiro prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_04: 'Quarto prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_05: 'Quinto prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_06: 'Sexto prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_07: 'Sétimo prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_08: 'Oitavo prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_09: 'Nono prêmio conferido e validado! Parabéns ao ganhador!',
+  prize_won_10: 'Décimo prêmio conferido e validado! Parabéns ao ganhador!',
   opening_classico: 'Senhoras e senhores, sejam muito bem-vindos ao grande Bingo! Preparem suas cartelas!',
   opening_aniversario: 'Atenção convidados! Vai começar o Bingo especial de Aniversário!',
   opening_festa_junina: 'Alô arraiá! Prepara a cartela que vai começar o grande Bingo da Festa Junina!',
@@ -55,6 +68,14 @@ const TENS_PT: Record<number, string> = {
   70: 'setenta',
 };
 
+export type VoicePlaybackEngine =
+  | 'webaudio-mp3'
+  | 'webaudio-piper'
+  | 'html-audio'
+  | 'system-say'
+  | 'web-speech'
+  | 'none';
+
 function clamp(value: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, value));
 }
@@ -81,20 +102,36 @@ function padBallNumber(num: number): string {
 }
 
 export class VoiceNarrator {
+  private readonly synth?: SoundSynthesizer;
   private narratorEnabled = true;
   private volume = 0.85;
   private voiceId: VoiceId = 'pt-BR-AntonioNeural';
 
-  private audioCache = new Map<string, HTMLAudioElement>();
+  private decodedBufferCache = new Map<string, AudioBuffer>();
+  private htmlAudioCache = new Map<string, HTMLAudioElement>();
+  private activeSourceNode: AudioBufferSourceNode | null = null;
   private activeAudio: HTMLAudioElement | null = null;
   private activeAbortController: AbortController | null = null;
   private activeBackendSay = false;
   private activeCleanup: (() => void) | null = null;
   private speaking = false;
   private speechToken = 0;
+  private lastSuccessEngine: VoicePlaybackEngine = 'none';
+
+  constructor(synth?: SoundSynthesizer) {
+    this.synth = synth;
+    this.synth?.onContextRebuilt(() => {
+      // Decoded AudioBuffers are tied to the old AudioContext sample rate
+      this.decodedBufferCache.clear();
+      this.htmlAudioCache.clear();
+    });
+  }
+
+  public getLastEngine(): VoicePlaybackEngine {
+    return this.lastSuccessEngine;
+  }
 
   public unlock(): void {
-    // Pre-warm browser speechSynthesis voice list if available
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
       try {
         window.speechSynthesis.getVoices();
@@ -102,7 +139,6 @@ export class VoiceNarrator {
         // Ignore
       }
     }
-    // Preload common announcement clips for instant playback when using neural voices
     if (this.voiceId !== 'system') {
       this.preloadAnnouncements(this.voiceId);
     }
@@ -125,6 +161,7 @@ export class VoiceNarrator {
   public setVoice(voice: VoiceId): void {
     if (this.voiceId === voice) return;
     this.voiceId = voice;
+    this.decodedBufferCache.clear();
     if (voice !== 'system') {
       this.preloadAnnouncements(voice);
     }
@@ -137,11 +174,23 @@ export class VoiceNarrator {
   public stopSpeech(): void {
     this.speechToken += 1;
     this.speaking = false;
+    this.synth?.setSfxDucked(false);
 
     if (this.activeCleanup) {
       const cleanup = this.activeCleanup;
       this.activeCleanup = null;
       cleanup();
+    }
+
+    if (this.activeSourceNode) {
+      try {
+        this.activeSourceNode.onended = null;
+        this.activeSourceNode.stop();
+        this.activeSourceNode.disconnect();
+      } catch {
+        // Ignore stop errors
+      }
+      this.activeSourceNode = null;
     }
 
     if (this.activeAudio) {
@@ -238,6 +287,52 @@ export class VoiceNarrator {
     await this.speakWithFallback(null, cleanText, timeoutMs);
   }
 
+  /**
+   * Forces an audible voice diagnostic test (even if narrator is off or volume is 0)
+   * so the operator can verify HDMI / speakers before or during an event.
+   */
+  public async speakDiagnosticTest(): Promise<{
+    ok: boolean;
+    engine: VoicePlaybackEngine;
+    error?: string;
+  }> {
+    const prevEnabled = this.narratorEnabled;
+    const prevVolume = this.volume;
+    const testVolume = Math.max(prevVolume, 0.75);
+
+    this.narratorEnabled = true;
+    this.setVolume(testVolume);
+    this.synth?.setVolume(testVolume);
+    this.synth?.unlock();
+
+    try {
+      const audioUrl =
+        this.voiceId !== 'system'
+          ? `/audio/voices/${this.voiceId}/ball_12.mp3`
+          : null;
+      const played = await this.speakWithFallback(
+        audioUrl,
+        'Teste de áudio do Bingo Pro. Bê, doze!',
+        8500
+      );
+      return {
+        ok: played,
+        engine: this.lastSuccessEngine,
+        error: played ? undefined : 'Nenhum motor de voz conseguiu reproduzir o teste.',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        engine: this.lastSuccessEngine,
+        error: err instanceof Error ? err.message : 'Erro desconhecido no teste de voz',
+      };
+    } finally {
+      this.narratorEnabled = prevEnabled;
+      this.setVolume(prevVolume);
+      this.synth?.setVolume(prevVolume);
+    }
+  }
+
   // ---------------------------------------------------------------------------
   // Playback pipeline & fallbacks
   // ---------------------------------------------------------------------------
@@ -246,65 +341,212 @@ export class VoiceNarrator {
     audioUrl: string | null,
     fallbackText: string,
     timeoutMs: number
-  ): Promise<void> {
-    // Cancel any currently playing narration cleanly
+  ): Promise<boolean> {
     this.stopSpeech();
 
     const token = ++this.speechToken;
     this.speaking = true;
+    this.synth?.setSfxDucked(true);
 
     try {
-      // 1. Primary path: pre-generated offline neural MP3
+      // 1. Primary path: unified Web Audio API (decodeAudioData -> voiceBus)
+      // Automatically resamples 24kHz mono MP3 to the active HDMI / speaker sample rate (48kHz / 44.1kHz).
       if (audioUrl) {
-        const played = await this.playMp3(audioUrl, token, timeoutMs);
-        if (played || token !== this.speechToken) {
-          return;
+        const webAudioPlayed = await this.playUrlViaWebAudio(audioUrl, token, timeoutMs);
+        if (token !== this.speechToken) return false;
+        if (webAudioPlayed) {
+          this.lastSuccessEngine = 'webaudio-mp3';
+          return true;
+        }
+
+        // 1b. Secondary MP3 attempt via HTMLAudioElement (with fixed failure-on-timeout)
+        const htmlPlayed = await this.playMp3HtmlFallback(audioUrl, token, timeoutMs);
+        if (token !== this.speechToken) return false;
+        if (htmlPlayed) {
+          this.lastSuccessEngine = 'html-audio';
+          return true;
         }
       }
 
-      if (token !== this.speechToken || !fallbackText) return;
+      if (token !== this.speechToken || !fallbackText) return false;
 
-      // 2. Dynamic neural TTS path: 100% offline Piper TTS (pt_BR-faber-medium)
+      // 2. Dynamic neural TTS path: 100% offline Piper TTS routed through unified Web Audio
       if (this.voiceId !== 'system') {
         const piperPlayed = await this.playViaPiper(fallbackText, token, timeoutMs);
-        if (piperPlayed || token !== this.speechToken) {
-          return;
+        if (token !== this.speechToken) return false;
+        if (piperPlayed) {
+          this.lastSuccessEngine = 'webaudio-piper';
+          return true;
         }
       }
 
-      if (token !== this.speechToken) return;
+      if (token !== this.speechToken) return false;
 
       // 3. Fallback 1: backend macOS `say` endpoint (/api/say)
       const apiPlayed = await this.playViaBackendSay(fallbackText, token, timeoutMs);
-      if (apiPlayed || token !== this.speechToken) {
-        return;
+      if (token !== this.speechToken) return false;
+      if (apiPlayed) {
+        this.lastSuccessEngine = 'system-say';
+        return true;
       }
 
-      if (token !== this.speechToken) return;
+      if (token !== this.speechToken) return false;
 
       // 4. Fallback 2: browser Web Speech API (pt-BR)
-      await this.playViaSpeechSynthesis(fallbackText, token, timeoutMs);
+      const webSpeechPlayed = await this.playViaSpeechSynthesis(fallbackText, token, timeoutMs);
+      if (webSpeechPlayed && token === this.speechToken) {
+        this.lastSuccessEngine = 'web-speech';
+      }
+      return webSpeechPlayed;
     } finally {
       if (token === this.speechToken) {
         this.speaking = false;
         this.activeCleanup = null;
+        this.synth?.setSfxDucked(false);
       }
     }
   }
 
-  private getOrCreateAudio(url: string): HTMLAudioElement {
-    let audio = this.audioCache.get(url);
+  private async getDecodedAudioBuffer(url: string, ctx: AudioContext): Promise<AudioBuffer | null> {
+    const cached = this.decodedBufferCache.get(url);
+    if (cached && Math.abs(cached.sampleRate - ctx.sampleRate) < 1) {
+      // Refresh LRU order
+      this.decodedBufferCache.delete(url);
+      this.decodedBufferCache.set(url, cached);
+      return cached;
+    }
+
+    if (typeof fetch !== 'function') return null;
+
+    const controller = new AbortController();
+    this.activeAbortController = controller;
+    try {
+      const response = await fetch(url, { signal: controller.signal });
+      if (!response.ok) return null;
+      const arrayBuf = await response.arrayBuffer();
+      const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+
+      this.decodedBufferCache.set(url, decoded);
+      if (this.decodedBufferCache.size > 85) {
+        const oldestKey = this.decodedBufferCache.keys().next().value;
+        if (oldestKey && oldestKey !== url) {
+          this.decodedBufferCache.delete(oldestKey);
+        }
+      }
+      return decoded;
+    } catch {
+      return null;
+    } finally {
+      if (this.activeAbortController === controller) {
+        this.activeAbortController = null;
+      }
+    }
+  }
+
+  private async playAudioBuffer(
+    buffer: AudioBuffer,
+    ctx: AudioContext,
+    voiceBus: GainNode,
+    token: number,
+    timeoutMs: number
+  ): Promise<boolean> {
+    if (token !== this.speechToken) return false;
+
+    // Ensure context is running before scheduling voice source
+    const state = ctx.state as string;
+    if (state === 'suspended' || state === 'interrupted') {
+      try {
+        await Promise.race([
+          ctx.resume(),
+          new Promise<void>((r) => setTimeout(r, 450)),
+        ]);
+      } catch {
+        // Check state below
+      }
+    }
+    if ((ctx.state as string) !== 'running' || token !== this.speechToken) {
+      return false;
+    }
+
+    return new Promise<boolean>((resolve) => {
+      let settled = false;
+      let timerId: ReturnType<typeof setTimeout> | null = null;
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(voiceBus);
+      this.activeSourceNode = source;
+
+      const finish = (ok: boolean): void => {
+        if (settled) return;
+        settled = true;
+        if (timerId !== null) {
+          clearTimeout(timerId);
+          timerId = null;
+        }
+        source.onended = null;
+        try {
+          source.stop();
+        } catch {
+          // Ignore if already ended
+        }
+        try {
+          source.disconnect();
+        } catch {
+          // Ignore
+        }
+        if (this.activeSourceNode === source) {
+          this.activeSourceNode = null;
+        }
+        if (this.activeCleanup === cancelCleanup) {
+          this.activeCleanup = null;
+        }
+        resolve(ok);
+      };
+
+      const cancelCleanup = (): void => finish(false);
+      this.activeCleanup = cancelCleanup;
+
+      source.onended = () => finish(true);
+
+      const maxWait = Math.min(timeoutMs, Math.ceil(buffer.duration * 1000) + 1500);
+      timerId = setTimeout(() => finish(false), maxWait);
+
+      try {
+        source.start(0);
+      } catch {
+        finish(false);
+      }
+    });
+  }
+
+  private async playUrlViaWebAudio(
+    url: string,
+    token: number,
+    timeoutMs: number
+  ): Promise<boolean> {
+    if (!this.synth) return false;
+    const ctx = this.synth.getAudioContext();
+    const voiceBus = this.synth.getVoiceBus();
+    if (!ctx || !voiceBus) return false;
+
+    const buffer = await this.getDecodedAudioBuffer(url, ctx);
+    if (!buffer || token !== this.speechToken) return false;
+
+    return this.playAudioBuffer(buffer, ctx, voiceBus, token, timeoutMs);
+  }
+
+  private getOrCreateHtmlAudio(url: string): HTMLAudioElement {
+    let audio = this.htmlAudioCache.get(url);
     if (!audio) {
       audio = new Audio();
       audio.preload = 'auto';
       audio.src = url;
-      this.audioCache.set(url, audio);
+      this.htmlAudioCache.set(url, audio);
 
-      // Keep cache bounded so long multi-voice sessions stay lightweight
-      if (this.audioCache.size > 170) {
-        const oldestKey = this.audioCache.keys().next().value;
+      if (this.htmlAudioCache.size > 60) {
+        const oldestKey = this.htmlAudioCache.keys().next().value;
         if (oldestKey && oldestKey !== url) {
-          this.audioCache.delete(oldestKey);
+          this.htmlAudioCache.delete(oldestKey);
         }
       }
     }
@@ -312,22 +554,39 @@ export class VoiceNarrator {
   }
 
   private preloadAnnouncements(voice: Exclude<VoiceId, 'system'>): void {
-    if (typeof Audio === 'undefined') return;
     const keys: readonly AnnouncementKey[] = ['bingo', 'pedra_maior', 'game_over', 'welcome'];
+    const ctx = this.synth?.getAudioContext();
+    if (ctx && typeof fetch === 'function') {
+      for (const key of keys) {
+        const url = `/audio/voices/${voice}/${key}.mp3`;
+        if (!this.decodedBufferCache.has(url)) {
+          void fetch(url)
+            .then((res) => (res.ok ? res.arrayBuffer() : null))
+            .then((buf) => (buf ? ctx.decodeAudioData(buf) : null))
+            .then((decoded) => {
+              if (decoded) this.decodedBufferCache.set(url, decoded);
+            })
+            .catch(() => {});
+        }
+      }
+      return;
+    }
+
+    if (typeof Audio === 'undefined') return;
     for (const key of keys) {
       const url = `/audio/voices/${voice}/${key}.mp3`;
-      if (!this.audioCache.has(url)) {
-        const el = this.getOrCreateAudio(url);
+      if (!this.htmlAudioCache.has(url)) {
+        const el = this.getOrCreateHtmlAudio(url);
         try {
           el.load();
         } catch {
-          // Ignore preload errors
+          // Ignore
         }
       }
     }
   }
 
-  private playMp3(url: string, token: number, timeoutMs: number): Promise<boolean> {
+  private playMp3HtmlFallback(url: string, token: number, timeoutMs: number): Promise<boolean> {
     if (typeof Audio === 'undefined') {
       return Promise.resolve(false);
     }
@@ -338,22 +597,27 @@ export class VoiceNarrator {
         return;
       }
 
-      const audio = this.getOrCreateAudio(url);
+      const audio = this.getOrCreateHtmlAudio(url);
       this.activeAudio = audio;
 
       let settled = false;
       let timerId: ReturnType<typeof setTimeout> | null = null;
+      let stallTimerId: ReturnType<typeof setTimeout> | null = null;
+      let lastTime = 0;
 
       const finish = (success: boolean): void => {
         if (settled) return;
         settled = true;
 
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
+        if (timerId !== null) clearTimeout(timerId);
+        if (stallTimerId !== null) clearTimeout(stallTimerId);
         audio.removeEventListener('ended', onEnded);
         audio.removeEventListener('error', onError);
+        audio.removeEventListener('timeupdate', onTimeUpdate);
+
+        if (!success) {
+          this.htmlAudioCache.delete(url);
+        }
 
         if (this.activeAudio === audio) {
           this.activeAudio = null;
@@ -364,30 +628,45 @@ export class VoiceNarrator {
         resolve(success);
       };
 
-      const onEnded = (): void => finish(true);
-      const onError = (): void => {
-        // Evict broken entry so future attempts can retry
-        this.audioCache.delete(url);
-        finish(false);
+      const resetStallWatchdog = (): void => {
+        if (stallTimerId !== null) clearTimeout(stallTimerId);
+        stallTimerId = setTimeout(() => {
+          if (audio.currentTime <= lastTime + 0.01) {
+            try {
+              audio.pause();
+              audio.currentTime = 0;
+            } catch {}
+            finish(false);
+          }
+        }, 2000);
       };
 
-      const cancelCleanup = (): void => {
-        finish(false);
+      const onTimeUpdate = (): void => {
+        if (audio.currentTime > lastTime + 0.01) {
+          lastTime = audio.currentTime;
+          resetStallWatchdog();
+        }
       };
+
+      const onEnded = (): void => finish(true);
+      const onError = (): void => finish(false);
+      const cancelCleanup = (): void => finish(false);
 
       this.activeCleanup = cancelCleanup;
       audio.addEventListener('ended', onEnded);
       audio.addEventListener('error', onError);
+      audio.addEventListener('timeupdate', onTimeUpdate);
 
+      // IMPORTANT: Timeout MUST resolve false so fallback engines actually run!
       timerId = setTimeout(() => {
         try {
           audio.pause();
           audio.currentTime = 0;
-        } catch {
-          // Ignore
-        }
-        finish(true);
+        } catch {}
+        finish(false);
       }, timeoutMs);
+
+      resetStallWatchdog();
 
       try {
         audio.pause();
@@ -395,9 +674,7 @@ export class VoiceNarrator {
         audio.volume = this.volume;
         const playPromise = audio.play();
         if (playPromise && typeof playPromise.then === 'function') {
-          playPromise.catch(() => {
-            finish(false);
-          });
+          playPromise.catch(() => finish(false));
         }
       } catch {
         finish(false);
@@ -405,7 +682,7 @@ export class VoiceNarrator {
     });
   }
 
-  private playBlobAudio(blob: Blob, token: number, timeoutMs: number): Promise<boolean> {
+  private playBlobAudioFallback(blob: Blob, token: number, timeoutMs: number): Promise<boolean> {
     if (
       typeof Audio === 'undefined' ||
       typeof URL === 'undefined' ||
@@ -427,32 +704,29 @@ export class VoiceNarrator {
 
       let settled = false;
       let timerId: ReturnType<typeof setTimeout> | null = null;
+      let stallTimerId: ReturnType<typeof setTimeout> | null = null;
+      let lastTime = 0;
 
       const finish = (success: boolean): void => {
         if (settled) return;
         settled = true;
 
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
+        if (timerId !== null) clearTimeout(timerId);
+        if (stallTimerId !== null) clearTimeout(stallTimerId);
 
         audio.removeEventListener('ended', onEnded);
         audio.removeEventListener('error', onError);
+        audio.removeEventListener('timeupdate', onTimeUpdate);
 
         try {
           audio.pause();
           audio.removeAttribute('src');
           audio.load();
-        } catch {
-          // Ignore audio teardown errors
-        }
+        } catch {}
 
         try {
           URL.revokeObjectURL(objectUrl);
-        } catch {
-          // Ignore object URL revoke errors
-        }
+        } catch {}
 
         if (this.activeAudio === audio) {
           this.activeAudio = null;
@@ -463,6 +737,22 @@ export class VoiceNarrator {
         resolve(success);
       };
 
+      const resetStallWatchdog = (): void => {
+        if (stallTimerId !== null) clearTimeout(stallTimerId);
+        stallTimerId = setTimeout(() => {
+          if (audio.currentTime <= lastTime + 0.01) {
+            finish(false);
+          }
+        }, 2000);
+      };
+
+      const onTimeUpdate = (): void => {
+        if (audio.currentTime > lastTime + 0.01) {
+          lastTime = audio.currentTime;
+          resetStallWatchdog();
+        }
+      };
+
       const onEnded = (): void => finish(true);
       const onError = (): void => finish(false);
       const cancelCleanup = (): void => finish(false);
@@ -470,18 +760,17 @@ export class VoiceNarrator {
       this.activeCleanup = cancelCleanup;
       audio.addEventListener('ended', onEnded);
       audio.addEventListener('error', onError);
+      audio.addEventListener('timeupdate', onTimeUpdate);
 
-      timerId = setTimeout(() => {
-        finish(true);
-      }, timeoutMs);
+      // IMPORTANT: Timeout resolves false so fallback engines run cleanly
+      timerId = setTimeout(() => finish(false), timeoutMs);
+      resetStallWatchdog();
 
       try {
         audio.volume = this.volume;
         const playPromise = audio.play();
         if (playPromise && typeof playPromise.then === 'function') {
-          playPromise.catch(() => {
-            finish(false);
-          });
+          playPromise.catch(() => finish(false));
         }
       } catch {
         finish(false);
@@ -494,12 +783,7 @@ export class VoiceNarrator {
     token: number,
     timeoutMs: number
   ): Promise<boolean> {
-    if (
-      typeof fetch !== 'function' ||
-      typeof Audio === 'undefined' ||
-      typeof URL === 'undefined' ||
-      typeof URL.createObjectURL !== 'function'
-    ) {
+    if (typeof fetch !== 'function') {
       return false;
     }
 
@@ -518,39 +802,40 @@ export class VoiceNarrator {
         signal: controller.signal,
       });
 
-      if (token !== this.speechToken) {
-        return true;
-      }
-
-      if (!response.ok) {
-        return false;
-      }
+      if (token !== this.speechToken) return false;
+      if (!response.ok) return false;
 
       const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
       if (contentType && !contentType.startsWith('audio/') && !contentType.includes('octet-stream')) {
         return false;
       }
 
-      const blob = await response.blob();
-      if (token !== this.speechToken) {
-        return true;
-      }
-
-      // A valid WAV header alone is 44 bytes; ignore empty/corrupt responses so fallback can run
-      if (!blob || blob.size < 44) {
-        return false;
-      }
+      const arrayBuf = await response.arrayBuffer();
+      if (token !== this.speechToken) return false;
+      if (!arrayBuf || arrayBuf.byteLength < 44) return false;
 
       clearTimeout(timerId);
       if (this.activeAbortController === controller) {
         this.activeAbortController = null;
       }
 
-      const played = await this.playBlobAudio(blob, token, timeoutMs);
-      if (token !== this.speechToken) {
-        return true;
+      // Prefer unified Web Audio playback (automatically resampled to active hardware sample rate)
+      if (this.synth) {
+        const ctx = this.synth.getAudioContext();
+        const voiceBus = this.synth.getVoiceBus();
+        if (ctx && voiceBus) {
+          try {
+            const decoded = await ctx.decodeAudioData(arrayBuf.slice(0));
+            if (token !== this.speechToken) return false;
+            return await this.playAudioBuffer(decoded, ctx, voiceBus, token, timeoutMs);
+          } catch {
+            // Fall through to HTMLAudio fallback
+          }
+        }
       }
-      return played;
+
+      const blob = new Blob([arrayBuf], { type: 'audio/wav' });
+      return await this.playBlobAudioFallback(blob, token, timeoutMs);
     } catch {
       return false;
     } finally {
@@ -578,27 +863,20 @@ export class VoiceNarrator {
       const response = await fetch('/api/say', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, voice: 'Luciana' }),
+        body: JSON.stringify({ text, voice: 'Luciana', volume: this.volume }),
         signal: controller.signal,
       });
 
-      if (token !== this.speechToken) {
-        return true;
-      }
+      if (token !== this.speechToken) return false;
+      if (!response.ok) return false;
 
-      if (!response.ok) {
-        return false;
-      }
-
-      // If backend streams audio bytes directly, play them via an object URL
       const contentType = response.headers.get('content-type') ?? '';
       if (contentType.startsWith('audio/')) {
         const blob = await response.blob();
-        if (token !== this.speechToken) return true;
-        return await this.playBlobAudio(blob, token, timeoutMs);
+        if (token !== this.speechToken) return false;
+        return await this.playBlobAudioFallback(blob, token, timeoutMs);
       }
 
-      // Otherwise backend ran macOS `say` on host and returned JSON upon completion
       return true;
     } catch {
       return false;
@@ -615,72 +893,80 @@ export class VoiceNarrator {
     text: string,
     token: number,
     timeoutMs: number
-  ): Promise<void> {
+  ): Promise<boolean> {
     if (
       typeof window === 'undefined' ||
       !('speechSynthesis' in window) ||
       typeof SpeechSynthesisUtterance === 'undefined'
     ) {
-      return Promise.resolve();
+      return Promise.resolve(false);
     }
 
-    return new Promise<void>((resolve) => {
+    return new Promise<boolean>((resolve) => {
       if (token !== this.speechToken) {
-        resolve();
+        resolve(false);
         return;
       }
 
       let settled = false;
       let timerId: ReturnType<typeof setTimeout> | null = null;
+      let speakDelayId: ReturnType<typeof setTimeout> | null = null;
 
-      const finish = (): void => {
+      const finish = (ok: boolean): void => {
         if (settled) return;
         settled = true;
-        if (timerId !== null) {
-          clearTimeout(timerId);
-          timerId = null;
-        }
+        if (timerId !== null) clearTimeout(timerId);
+        if (speakDelayId !== null) clearTimeout(speakDelayId);
         if (this.activeCleanup === cancelCleanup) {
           this.activeCleanup = null;
         }
-        resolve();
+        resolve(ok);
       };
 
-      const cancelCleanup = (): void => {
-        finish();
-      };
-
+      const cancelCleanup = (): void => finish(false);
       this.activeCleanup = cancelCleanup;
 
       try {
-        window.speechSynthesis.cancel();
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.lang = 'pt-BR';
-        utterance.rate = 1.02;
-        utterance.pitch = 1.0;
-        utterance.volume = this.volume;
-
-        const ptVoice = this.pickBestPtBrVoice();
-        if (ptVoice) {
-          utterance.voice = ptVoice;
+        if (window.speechSynthesis.speaking || window.speechSynthesis.pending) {
+          window.speechSynthesis.cancel();
         }
 
-        utterance.onend = () => finish();
-        utterance.onerror = () => finish();
-
-        // Safety timeout in case the browser drops the speechSynthesis onend event
-        timerId = setTimeout(() => {
-          try {
-            window.speechSynthesis.cancel();
-          } catch {
-            // Ignore
+        // WebKit drops utterance events if speak() is called synchronously right after cancel()
+        speakDelayId = setTimeout(() => {
+          if (settled || token !== this.speechToken) {
+            finish(false);
+            return;
           }
-          finish();
-        }, timeoutMs);
 
-        window.speechSynthesis.speak(utterance);
+          try {
+            const utterance = new SpeechSynthesisUtterance(text);
+            utterance.lang = 'pt-BR';
+            utterance.rate = 1.02;
+            utterance.pitch = 1.0;
+            utterance.volume = this.volume;
+
+            const ptVoice = this.pickBestPtBrVoice();
+            if (ptVoice) {
+              utterance.voice = ptVoice;
+            }
+
+            utterance.onend = () => finish(true);
+            utterance.onerror = () => finish(false);
+
+            timerId = setTimeout(() => {
+              try {
+                window.speechSynthesis.cancel();
+              } catch {}
+              finish(false);
+            }, timeoutMs);
+
+            window.speechSynthesis.speak(utterance);
+          } catch {
+            finish(false);
+          }
+        }, 60);
       } catch {
-        finish();
+        finish(false);
       }
     });
   }
@@ -694,7 +980,6 @@ export class VoiceNarrator {
         v.lang.toLowerCase().replace('_', '-').startsWith('pt-br')
       );
       if (ptBrVoices.length > 0) {
-        // Prefer Luciana / Felipe / Google / Microsoft voices if present
         const preferred = ptBrVoices.find((v) =>
           /luciana|felipe|antonio|francisca|google|microsoft/i.test(v.name)
         );

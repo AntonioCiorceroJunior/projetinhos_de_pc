@@ -328,7 +328,7 @@ export function generateBallShowmanCallout(
   num: number,
   drawn: number[],
   ai: AISettings,
-  patternName?: string
+  patternOrNames?: string | string[]
 ): ShowmanCallout {
   const shortLabel = getTraditionalCallout(num);
 
@@ -351,7 +351,9 @@ export function generateBallShowmanCallout(
   const streakInfo = getTrailingColumnStreak(sequence);
   const personality: ShowmanPersonality = ai.personality;
   const prize = ai.current_prize.trim();
-  const pattern = (patternName ?? '').trim();
+  const pattern = Array.isArray(patternOrNames)
+    ? patternOrNames.map((p) => p.trim()).filter(Boolean).slice(0, 3).join(', ')
+    : (patternOrNames ?? '').trim();
 
   // 1. Key game milestones (highest priority)
   if (drawCount === 1) {
@@ -505,7 +507,7 @@ export function generatePedraWinnerShoutout(
 
 export function buildLiveTickerItems(
   state: BingoPersistedState,
-  patternName: string
+  patternOrNames: string | string[]
 ): string[] {
   const items: string[] = [];
   const drawn = state.drawn;
@@ -515,7 +517,9 @@ export function buildLiveTickerItems(
   const theme = getEventTheme(ai.event_theme);
   const prize = ai.current_prize.trim();
   const honoree = ai.event_honoree.trim();
-  const cleanPattern = patternName.trim() || 'Cartela Cheia';
+  const cleanPattern = Array.isArray(patternOrNames)
+    ? (patternOrNames.map((p) => p.trim()).filter(Boolean).join(' • ') || 'Cartela Cheia')
+    : (patternOrNames.trim() || 'Cartela Cheia');
 
   // 1. Current ball callout (or warm-up)
   if (state.current !== null) {

@@ -1,7 +1,11 @@
 import React from 'react';
 import {
+  BellRing,
   Dices,
+  Drum,
+  HeartHandshake,
   Megaphone,
+  Music,
   Pause,
   Play,
   RotateCcw,
@@ -11,6 +15,7 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
+import { SoundboardEffect } from '../types';
 
 interface ControlsPanelProps {
   isDrawing: boolean;
@@ -18,11 +23,13 @@ interface ControlsPanelProps {
   drawnCount: number;
   narratorEnabled: boolean;
   sfxEnabled: boolean;
+  bgmEnabled?: boolean;
   volume: number;
   autoMode: boolean;
   autoRunning: boolean;
   autoInterval: number;
   autoProgress: number;
+  narratorSpeaking?: boolean;
   resetArmed: boolean;
   undoArmed: boolean;
   onStartDraw: () => void;
@@ -31,6 +38,8 @@ interface ControlsPanelProps {
   onSetAutoInterval: (sec: number) => void;
   onToggleNarrator: (enabled: boolean) => void;
   onToggleSfx: (enabled: boolean) => void;
+  onToggleBgm?: (enabled: boolean) => void;
+  onPlaySoundboard?: (effect: SoundboardEffect) => void;
   onSetVolume: (vol: number) => void;
   onUndo: () => void;
   onReset: () => void;
@@ -44,11 +53,13 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
   drawnCount,
   narratorEnabled,
   sfxEnabled,
+  bgmEnabled = false,
   volume,
   autoMode,
   autoRunning,
   autoInterval,
   autoProgress,
+  narratorSpeaking = false,
   resetArmed,
   undoArmed,
   onStartDraw,
@@ -57,6 +68,8 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
   onSetAutoInterval,
   onToggleNarrator,
   onToggleSfx,
+  onToggleBgm,
+  onPlaySoundboard,
   onSetVolume,
   onUndo,
   onReset,
@@ -71,6 +84,8 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
     }
   };
 
+  const isVolumeMuted = volume <= 0.001;
+
   let heroVariant = 'hero-btn--gold';
   let heroLabel = 'SORTEAR';
   let HeroIcon = Sparkles;
@@ -82,7 +97,11 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
   } else if (autoMode) {
     if (autoRunning) {
       heroVariant = 'hero-btn--red';
-      heroLabel = isDrawing ? 'SORTEANDO...' : 'PAUSAR';
+      heroLabel = isDrawing
+        ? 'SORTEANDO... (PAUSAR)'
+        : narratorSpeaking
+          ? 'LOCUTOR FALANDO... (PAUSAR)'
+          : 'PAUSAR';
       HeroIcon = Pause;
     } else {
       heroVariant = 'hero-btn--green';
@@ -102,25 +121,48 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
         <div className="audio-controls-group">
           <button
             type="button"
-            className={`toggle-pill ${narratorEnabled ? 'is-on' : ''}`}
+            className={`toggle-pill ${narratorEnabled ? (isVolumeMuted ? 'is-muted-warn' : 'is-on') : ''}`}
             onClick={() => onToggleNarrator(!narratorEnabled)}
-            title="Ativar ou desativar locução em voz"
+            title={
+              isVolumeMuted
+                ? 'Volume em 0% — aumente o volume ou pressione M'
+                : 'Ativar ou desativar locução em voz'
+            }
           >
-            {narratorEnabled ? <Megaphone size={15} /> : <VolumeX size={15} />}
+            {narratorEnabled && !isVolumeMuted ? <Megaphone size={15} /> : <VolumeX size={15} />}
             <span>Narrador</span>
           </button>
 
           <button
             type="button"
-            className={`toggle-pill ${sfxEnabled ? 'is-on' : ''}`}
+            className={`toggle-pill ${sfxEnabled ? (isVolumeMuted ? 'is-muted-warn' : 'is-on') : ''}`}
             onClick={() => onToggleSfx(!sfxEnabled)}
-            title="Ativar ou desativar efeitos sonoros"
+            title={
+              isVolumeMuted
+                ? 'Volume em 0% — aumente o volume ou pressione M'
+                : 'Ativar ou desativar efeitos sonoros'
+            }
           >
-            {sfxEnabled ? <Volume2 size={15} /> : <VolumeX size={15} />}
+            {sfxEnabled && !isVolumeMuted ? <Volume2 size={15} /> : <VolumeX size={15} />}
             <span>Efeitos</span>
           </button>
 
-          <label className="volume-mini" title={`Volume geral: ${Math.round(volume * 100)}%`}>
+          {onToggleBgm && (
+            <button
+              type="button"
+              className={`toggle-pill ${bgmEnabled ? (isVolumeMuted ? 'is-muted-warn' : 'is-on') : ''}`}
+              onClick={() => onToggleBgm(!bgmEnabled)}
+              title="Trilha sonora ambiente suave (abaixa automaticamente quando o locutor fala)"
+            >
+              <Music size={15} />
+              <span>Música</span>
+            </button>
+          )}
+
+          <label
+            className={`volume-mini ${isVolumeMuted ? 'is-muted-warn' : ''}`}
+            title={`Volume geral: ${Math.round(volume * 100)}% (Atalho M para mutar)`}
+          >
             <input
               type="range"
               min={0}
@@ -130,7 +172,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
               onChange={(e) => onSetVolume(parseFloat(e.target.value))}
               aria-label="Volume geral"
             />
-            <span>{Math.round(volume * 100)}%</span>
+            <span>{isVolumeMuted ? 'MUDO' : `${Math.round(volume * 100)}%`}</span>
           </label>
         </div>
 
@@ -156,21 +198,23 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
             </button>
           </div>
 
-          {autoMode && (
-            <label className="interval-slider" title="Intervalo entre sorteios automáticos">
-              <span className="interval-label">Intervalo</span>
-              <input
-                type="range"
-                min={3}
-                max={10}
-                step={0.5}
-                value={autoInterval}
-                onChange={(e) => onSetAutoInterval(parseFloat(e.target.value))}
-                aria-label="Intervalo do modo automático em segundos"
-              />
-              <strong className="interval-value">{autoInterval.toFixed(1)}s</strong>
-            </label>
-          )}
+          <label
+            className={`interval-slider ${autoMode ? '' : 'is-hidden-slot'}`}
+            title="Intervalo entre sorteios automáticos"
+          >
+            <span className="interval-label">Intervalo</span>
+            <input
+              type="range"
+              min={3}
+              max={10}
+              step={0.5}
+              value={autoInterval}
+              disabled={!autoMode}
+              onChange={(e) => onSetAutoInterval(parseFloat(e.target.value))}
+              aria-label="Intervalo do modo automático em segundos"
+            />
+            <strong className="interval-value">{autoInterval.toFixed(1)}s</strong>
+          </label>
         </div>
       </div>
 
@@ -204,7 +248,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
           title="Devolver a última bola sorteada ao globo (Z)"
         >
           <Undo2 size={16} />
-          <span>{undoArmed ? 'Confirmar Desfazer?' : 'Desfazer'}</span>
+          <span>{undoArmed ? 'Confirmar?' : 'Desfazer'}</span>
         </button>
 
         <button
@@ -215,7 +259,7 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
           title="Reiniciar partida (clique duas vezes para confirmar)"
         >
           <RotateCcw size={16} />
-          <span>{resetArmed ? 'Confirmar Reinício?' : 'Reiniciar'}</span>
+          <span>{resetArmed ? 'Zerar mesmo?' : 'Reiniciar'}</span>
         </button>
 
         <button
@@ -234,12 +278,58 @@ export const ControlsPanel: React.FC<ControlsPanelProps> = ({
           className="sec-btn sec-btn--bingo"
           onClick={onTriggerBingo}
           disabled={isDrawing || drawnCount === 0}
-          title="Conferir BINGO (B)"
+          title="Conferir BINGO na TV (B)"
         >
           <Trophy size={16} />
           <span>BINGO!</span>
         </button>
       </div>
+
+      {onPlaySoundboard && (
+        <div className="soundboard-row" aria-label="Soundboard de Palco">
+          <span className="soundboard-label">Palco</span>
+          <button
+            type="button"
+            className="soundboard-btn"
+            disabled={!sfxEnabled || isVolumeMuted}
+            onClick={() => onPlaySoundboard('drumroll')}
+            title="Rufar de tambores (suspense)"
+          >
+            <Drum size={14} />
+            <span>Tambores</span>
+          </button>
+          <button
+            type="button"
+            className="soundboard-btn"
+            disabled={!sfxEnabled || isVolumeMuted}
+            onClick={() => onPlaySoundboard('applause')}
+            title="Aplausos da plateia"
+          >
+            <HeartHandshake size={14} />
+            <span>Aplausos</span>
+          </button>
+          <button
+            type="button"
+            className="soundboard-btn"
+            disabled={!sfxEnabled || isVolumeMuted}
+            onClick={() => onPlaySoundboard('stinger')}
+            title="Vinheta de prêmio"
+          >
+            <BellRing size={14} />
+            <span>Vinheta</span>
+          </button>
+          <button
+            type="button"
+            className="soundboard-btn soundboard-btn--warn"
+            disabled={!sfxEnabled || isVolumeMuted}
+            onClick={() => onPlaySoundboard('buzzer')}
+            title="Buzina de cartela falsa"
+          >
+            <VolumeX size={14} />
+            <span>Buzina</span>
+          </button>
+        </div>
+      )}
     </section>
   );
 };

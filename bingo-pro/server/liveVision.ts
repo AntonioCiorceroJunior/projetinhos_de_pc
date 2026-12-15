@@ -191,7 +191,7 @@ export async function analyzeRoomFrame(params: AnalyzeRoomFrameParams): Promise<
 
   // Step 1: Layer 1 — ultra-fast offline Apple Vision Neural Engine (~20-50ms)
   try {
-    await fs.writeFile(tmpPath, imageBuffer);
+    await fs.writeFile(tmpPath, imageBuffer, { mode: 0o600 });
 
     const { stdout } = await execFileAsync(ROOM_VISION_BINARY_PATH, [tmpPath], {
       timeout: ROOM_VISION_TIMEOUT_MS,

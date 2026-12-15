@@ -5,6 +5,7 @@ const TEX_WIDTH = 512;
 const TEX_HEIGHT = 256;
 
 const textureCache = new Map<number, THREE.CanvasTexture>();
+const heroTextureCache = new Map<number, THREE.CanvasTexture>();
 let finishMap: THREE.CanvasTexture | undefined;
 
 interface MedallionSpec {
@@ -155,8 +156,15 @@ function drawMedallion(
   ctx.fillStyle = '#0b1220';
   ctx.fillText(numStr, 0, radius * 0.19);
 
-  // Authentic orientation bar under 6 / 9 / 66 / 69
-  if (ballNumber === 6 || ballNumber === 9 || ballNumber === 66 || ballNumber === 69) {
+  // Authentic orientation bar under 6 / 9 / 19 / 61 / 66 / 69
+  if (
+    ballNumber === 6 ||
+    ballNumber === 9 ||
+    ballNumber === 19 ||
+    ballNumber === 61 ||
+    ballNumber === 66 ||
+    ballNumber === 69
+  ) {
     ctx.beginPath();
     ctx.roundRect(-radius * 0.28, radius * 0.62, radius * 0.56, Math.max(2.2, radius * 0.065), 2);
     ctx.fillStyle = ringColor;
@@ -166,20 +174,23 @@ function drawMedallion(
   ctx.restore();
 }
 
-function createBallCanvasTexture(ballNumber: number): THREE.CanvasTexture {
+function createBallCanvasTexture(ballNumber: number, scale = 1): THREE.CanvasTexture {
   const letter = numberToLetter(ballNumber);
   const palette = COLUMN_COLORS[letter];
   const isN = letter === 'N';
 
   const canvas = document.createElement('canvas');
-  canvas.width = TEX_WIDTH;
-  canvas.height = TEX_HEIGHT;
+  canvas.width = TEX_WIDTH * scale;
+  canvas.height = TEX_HEIGHT * scale;
 
   const ctx = canvas.getContext('2d');
   if (!ctx) {
     const fallback = new THREE.CanvasTexture(canvas);
     fallback.colorSpace = THREE.SRGBColorSpace;
     return fallback;
+  }
+  if (scale !== 1) {
+    ctx.scale(scale, scale);
   }
 
   // 1. Rich vertical gradient base mimicking glossy lacquered lottery resin
@@ -269,8 +280,31 @@ export function getBallTexture(ballNumber: number): THREE.CanvasTexture {
   if (existing) {
     return existing;
   }
-  const created = createBallCanvasTexture(clamped);
+  const created = createBallCanvasTexture(clamped, 1);
   textureCache.set(clamped, created);
+  return created;
+}
+
+/**
+ * Returns a crisp 1024x512 CanvasTexture for the foreground hero ball (bounded LRU).
+ */
+export function getHeroBallTexture(ballNumber: number): THREE.CanvasTexture {
+  const clamped = Math.max(1, Math.min(TOTAL_NUMBERS, Math.round(ballNumber)));
+  const existing = heroTextureCache.get(clamped);
+  if (existing) {
+    heroTextureCache.delete(clamped);
+    heroTextureCache.set(clamped, existing);
+    return existing;
+  }
+  const created = createBallCanvasTexture(clamped, 2);
+  heroTextureCache.set(clamped, created);
+  if (heroTextureCache.size > 10) {
+    const oldestKey = heroTextureCache.keys().next().value;
+    if (oldestKey !== undefined && oldestKey !== clamped) {
+      heroTextureCache.get(oldestKey)?.dispose();
+      heroTextureCache.delete(oldestKey);
+    }
+  }
   return created;
 }
 
@@ -291,6 +325,10 @@ export function disposeAllTextures(): void {
     tex.dispose();
   }
   textureCache.clear();
+  for (const tex of heroTextureCache.values()) {
+    tex.dispose();
+  }
+  heroTextureCache.clear();
   finishMap?.dispose();
   finishMap = undefined;
 }

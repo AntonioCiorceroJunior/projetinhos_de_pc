@@ -8,6 +8,7 @@ import {
   Crop,
   Cpu,
   Edit3,
+  Flame,
   Loader2,
   RotateCcw,
   RotateCw,
@@ -22,15 +23,20 @@ import {
   CardOCRResult,
   COLUMN_COLORS,
   COLUMN_RANGES,
+  GameMode,
+  numberToLetter,
   TOTAL_NUMBERS,
 } from '../types';
-import { checkPatternWin } from '../utils/patterns';
+import { checkMultiPatternWin, evaluateNaLoucaCard, normalizeActivePatterns } from '../utils/patterns';
 import { CardPhotoPreview, type PhotoArea } from './CardPhotoPreview';
 
 interface CameraCardScannerProps {
   drawn: number[];
   patternId: BingoPatternId;
+  activePatterns?: BingoPatternId[];
   customPattern: boolean[][];
+  gameMode?: GameMode;
+  naLoucaTarget?: number;
   onOpenManual?: () => void;
 }
 
@@ -77,9 +83,20 @@ function downscaleImageToJpegDataUrl(
 export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
   drawn,
   patternId,
+  activePatterns,
   customPattern,
+  gameMode = 'normal',
+  naLoucaTarget = 5,
   onOpenManual,
 }) => {
+  const mountedRef = useRef(true);
+  const uploadSeqRef = useRef(0);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
   const previewRef = useRef<HTMLImageElement | null>(null);
   const scanRequestRef = useRef<AbortController | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -271,12 +288,14 @@ export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
       e.target.value = '';
       if (!file) return;
 
+      const seq = ++uploadSeqRef.current;
       stopCamera();
       setCameraStatus('paused');
       setScanError(null);
 
       const reader = new FileReader();
       reader.onload = () => {
+        if (!mountedRef.current || uploadSeqRef.current !== seq) return;
         const result = typeof reader.result === 'string' ? reader.result : '';
         if (!result) {
           setScanError('Não foi possível ler o arquivo selecionado.');
@@ -286,15 +305,18 @@ export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
 
         const img = new Image();
         img.onload = () => {
+          if (!mountedRef.current || uploadSeqRef.current !== seq) return;
           const jpegUrl = downscaleImageToJpegDataUrl(img) || result;
           void sendDataUrlToOCR(jpegUrl);
         };
         img.onerror = () => {
+          if (!mountedRef.current || uploadSeqRef.current !== seq) return;
           void sendDataUrlToOCR(result);
         };
         img.src = result;
       };
       reader.onerror = () => {
+        if (!mountedRef.current || uploadSeqRef.current !== seq) return;
         setScanError('Erro ao abrir imagem selecionada.');
       };
       reader.readAsDataURL(file);
@@ -353,7 +375,12 @@ export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
   const outsideRound = [...grid.flat(), ...alternateGrid.flat()].some(value => value !== null && value > TOTAL_NUMBERS);
   const scannedNumbers = alternateGrid.flat().filter((value): value is number => value !== null);
 
-  // Leave uncertain cells out of the pattern check until the operator confirms the digit.
+  const normalizedPatterns = useMemo(
+    () => normalizeActivePatterns(activePatterns, patternId),
+    [activePatterns, patternId]
+  );
+
+  // Leave uncertain or out-of-column cells out of the pattern check until the operator confirms the digit.
   const verification = useMemo(() => {
     const counts = new Map<number, number>();
     for (const value of grid.flat()) {
@@ -361,17 +388,41 @@ export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
     }
     const trustworthy = (r: number, c: number) => {
       const value = grid[r][c];
-      return value !== null && value >= 1 && value <= TOTAL_NUMBERS &&
-        counts.get(value) === 1 && confidences[r][c] >= 0.75;
+      if (value === null || value < 1 || value > TOTAL_NUMBERS) return false;
+      if (counts.get(value) !== 1 || confidences[r][c] < 0.75) return false;
+      if (layout === 'bingo75') {
+        const [minCol, maxCol] = COLUMN_RANGES[BINGO_LETTERS[c]];
+        if (value < minCol || value > maxCol) return false;
+      }
+      return true;
     };
     const matchedCells = grid.map((row, r) => row.map((value, c) =>
       value === 0 || (value !== null && trustworthy(r, c) && drawnSet.has(value))
     ));
-    const check = checkPatternWin(matchedCells, patternId, customPattern, freeCenter);
+    if (gameMode === 'na_louca') {
+      const nl = evaluateNaLoucaCard(matchedCells, naLoucaTarget, freeCenter);
+      return {
+        matchedCells,
+        winningCellMask: nl.winningCellMask,
+        matchedPatterns: nl.isWinner
+          ? [{ patternId: 'full_card' as BingoPatternId, variantLabel: nl.description }]
+          : [],
+        nearMisses: [] as Array<{ patternId: BingoPatternId; variantLabel: string; ballLabel: string }>,
+        isWinner: nl.isWinner,
+        description: nl.description,
+        missingCount: nl.remainingNeeded,
+        missingNumbers: [] as number[],
+        missingUnreadableCount: 0,
+        filledCount: grid.flat().filter(value => value !== null && value !== 0).length,
+        counts,
+      };
+    }
+
+    const check = checkMultiPatternWin(matchedCells, normalizedPatterns, customPattern, freeCenter);
     const missingNumbers: number[] = [];
     let missingUnreadableCount = 0;
 
-    for (const [r, c] of check.missingCells) {
+    for (const [r, c] of check.bestMissingCells) {
       const val = grid[r][c];
       if (val !== null && trustworthy(r, c)) {
         missingNumbers.push(val);
@@ -381,17 +432,30 @@ export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
     }
     missingNumbers.sort((a, b) => a - b);
 
+    const nearMisses = check.nearMisses.map((nm) => {
+      const [mr, mc] = nm.missingCells[0];
+      const val = grid[mr][mc];
+      const label =
+        val !== null && trustworthy(mr, mc)
+          ? `${numberToLetter(val)}-${String(val).padStart(2, '0')}`
+          : 'célula pendente';
+      return { ...nm, ballLabel: label };
+    });
+
     return {
       matchedCells,
+      winningCellMask: check.winningCellMask,
+      matchedPatterns: check.matchedPatterns,
+      nearMisses,
       isWinner: check.isWinner,
-      description: check.description,
-      missingCount: check.missingCells.length,
-      missingNumbers,
+      description: check.primaryDescription,
+      missingCount: check.bestMissingCount,
+      missingNumbers: Array.from(new Set(missingNumbers)),
       missingUnreadableCount,
       filledCount: grid.flat().filter(value => value !== null && value !== 0).length,
       counts,
     };
-  }, [grid, confidences, drawnSet, patternId, customPattern, freeCenter]);
+  }, [grid, confidences, drawnSet, layout, normalizedPatterns, customPattern, freeCenter, gameMode, naLoucaTarget]);
 
   return (
     <div className="scanner-layout">
@@ -630,6 +694,7 @@ export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
                 row.map((val, c) => {
                   const isCenter = val === 0;
                   const matched = verification.matchedCells[r][c];
+                  const inWinPattern = verification.winningCellMask[r]?.[c] ?? false;
                   const conf = confidences[r]?.[c] ?? 0;
                   const isLowConf = !isCenter && hasScanned && (val === null || conf < 0.75);
                   const isEditing = editingCell?.r === r && editingCell?.c === c;
@@ -658,6 +723,7 @@ export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
                         'bingo-card-cell',
                         'scanner-grid-cell',
                         matched ? 'is-matched' : '',
+                        inWinPattern ? 'is-winning-cell' : '',
                         needsReview ? 'is-low-conf' : '',
                         isEditing ? 'is-editing' : '',
                       ]
@@ -719,6 +785,32 @@ export const CameraCardScanner: React.FC<CameraCardScannerProps> = ({
               <span className="legend-dot legend-dot--warn" /> Revisar / Faltando
             </div>
           </div>
+
+          {hasScanned && verification.isWinner && !outsideRound && verification.matchedPatterns.length > 0 && (
+            <div className="matched-patterns-chips">
+              {verification.matchedPatterns.map((mp) => (
+                <span key={`${mp.patternId}-${mp.variantLabel}`} className="matched-pattern-chip">
+                  ✅ {mp.variantLabel}
+                </span>
+              ))}
+            </div>
+          )}
+
+          {hasScanned && !verification.isWinner && verification.nearMisses.length > 0 && (
+            <div className="near-miss-box">
+              <div className="near-miss-head">
+                <Flame size={15} />
+                <strong>POR 1 BOLA!</strong>
+              </div>
+              <div className="near-miss-list">
+                {verification.nearMisses.slice(0, 6).map((nm) => (
+                  <span key={`${nm.patternId}-${nm.variantLabel}`} className="near-miss-chip">
+                    Falta <strong>{nm.ballLabel}</strong> ({nm.variantLabel})
+                  </span>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Missing Numbers List */}
           {hasScanned && !verification.isWinner && (verification.missingNumbers.length > 0 || verification.missingUnreadableCount > 0) && (

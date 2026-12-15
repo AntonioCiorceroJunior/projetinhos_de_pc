@@ -18,11 +18,40 @@ const SHAPES = [[5, 5], [3, 9], [3, 5], [4, 4], [3, 3], [4, 5], [5, 4]] as const
 const FREE_LABEL = /^(?:FREE|LIVRE|GR[ÁA]TIS|★|☆|\*)$/i;
 const TOLERANCE = 0.29;
 
+const BINGO_COL_RANGES: Record<string, [number, number]> = {
+  B: [1, 15],
+  I: [16, 30],
+  N: [31, 45],
+  G: [46, 60],
+  O: [61, 75],
+};
+
 export function readNumber(text: string): number | null {
-  const match = text.trim().match(/^(?:[BINGO]\s*[-–:]?\s*)?[(\[]?(\d{1,2})[)\]]?$/i);
-  if (!match) return null;
-  const value = Number(match[1]);
-  return value >= 1 && value <= 90 ? value : null;
+  const trimmed = text.trim();
+  // Pure number (optionally wrapped in brackets/parens)
+  const plain = trimmed.match(/^[(\[]?(\d{1,2})[)\]]?$/);
+  if (plain) {
+    const value = Number(plain[1]);
+    return value >= 1 && value <= 90 ? value : null;
+  }
+  // Separated letter+number like "B-07" or "G 48"
+  const separated = trimmed.match(/^([BINGO])[\s\-–.:/]+(\d{1,2})$/i);
+  if (separated) {
+    const value = Number(separated[2]);
+    return value >= 1 && value <= 90 ? value : null;
+  }
+  // Attached letter+number (e.g. "B12" vs OCR misread of "12" as "I2"):
+  // accept only when the digit belongs to that letter's BINGO-75 range.
+  const attached = trimmed.match(/^([BINGO])(\d{1,2})$/i);
+  if (attached) {
+    const letter = attached[1].toUpperCase();
+    const value = Number(attached[2]);
+    const range = BINGO_COL_RANGES[letter];
+    if (range && value >= range[0] && value <= range[1]) {
+      return value;
+    }
+  }
+  return null;
 }
 
 function nearestLine(value: number, axis: Axis, size: number): number {

@@ -19,30 +19,36 @@ export const MasterBoard: React.FC<MasterBoardProps> = ({
   onOpenReview,
   tvMode = false,
 }) => {
-  const drawnSet = useMemo(() => new Set(drawn), [drawn]);
+  const drawOrderMap = useMemo(() => {
+    const map = new Map<number, number>();
+    drawn.forEach((num, idx) => map.set(num, idx + 1));
+    return map;
+  }, [drawn]);
 
   return (
     <section className={`master-board ${tvMode ? 'master-board--tv' : ''}`} aria-label="Painel Geral de Números">
-      <div className="master-board-head">
-        <div className="master-board-title-group">
-          <h2 className="master-board-title">PAINEL GERAL</h2>
-          <span className="master-board-sub">
-            {drawn.length} {drawn.length === 1 ? 'sorteada' : 'sorteadas'}
-          </span>
-        </div>
+      {!tvMode && (
+        <div className="master-board-head">
+          <div className="master-board-title-group">
+            <h2 className="master-board-title">PAINEL GERAL</h2>
+            <span className="master-board-sub">
+              {drawn.length} {drawn.length === 1 ? 'sorteada' : 'sorteadas'}
+            </span>
+          </div>
 
-        {!tvMode && onOpenReview && (
-          <button
-            type="button"
-            className="ver-conferencia-btn"
-            onClick={onOpenReview}
-            title="Abrir tela de Conferência ampliada (V)"
-          >
-            <Eye size={16} />
-            <span>VER</span>
-          </button>
-        )}
-      </div>
+          {onOpenReview && (
+            <button
+              type="button"
+              className="ver-conferencia-btn"
+              onClick={onOpenReview}
+              title="Abrir tela de Conferência ampliada (V)"
+            >
+              <Eye size={16} />
+              <span>VER</span>
+            </button>
+          )}
+        </div>
+      )}
 
       <div className="master-board-columns">
         {BINGO_LETTERS.map((letter) => {
@@ -50,7 +56,7 @@ export const MasterBoard: React.FC<MasterBoardProps> = ({
           const numbers = getColumnNumbers(letter);
 
           return (
-            <div key={letter} className="board-col">
+            <div key={letter} className={`board-col board-col--${letter.toLowerCase()}`}>
               <div
                 className="board-col-header"
                 style={{
@@ -63,19 +69,25 @@ export const MasterBoard: React.FC<MasterBoardProps> = ({
 
               <div className="board-col-cells">
                 {numbers.map((num) => {
-                  const isDrawn = drawnSet.has(num);
+                  const order = drawOrderMap.get(num);
+                  const isDrawn = order !== undefined;
                   const isLatest = currentNumber === num;
 
                   return (
                     <div
                       key={num}
                       className={`board-cell ${isDrawn ? 'is-drawn' : ''} ${isLatest ? 'is-latest' : ''}`}
+                      title={
+                        !tvMode && isDrawn
+                          ? `${letter}-${String(num).padStart(2, '0')} • Sorteada em ${order}º lugar`
+                          : undefined
+                      }
                       style={
-                        isDrawn
+                        isDrawn && !isLatest
                           ? {
-                              backgroundColor: isLatest ? undefined : `${palette.primary}e6`,
-                              color: isLatest ? undefined : palette.text,
-                              borderColor: isLatest ? undefined : palette.light,
+                              background: `linear-gradient(180deg, ${palette.primary}, ${palette.dark})`,
+                              color: palette.text,
+                              borderColor: palette.light,
                             }
                           : undefined
                       }

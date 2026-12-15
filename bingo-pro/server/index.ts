@@ -9,10 +9,13 @@ import { fileURLToPath } from 'node:url';
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
+  normalizeEventManagementData,
+} from '../src/utils/eventManagement.ts';
+import {
   TOTAL_NUMBERS,
   type AISettings,
-  type BingoPatternId,
   type BingoPersistedState,
+  type EventManagementData,
   type EventThemeId,
   type GlobeTheme,
   type PedraMaiorState,
@@ -21,6 +24,25 @@ import {
   type VoiceId,
   type WSMessage,
 } from '../src/types.ts';
+import {
+  normalizeActivePatterns,
+  normalizeCustomPattern,
+} from '../src/utils/patterns.ts';
+import {
+  getLocalDateKey,
+  normalizeCardBatch,
+  normalizeEventLogo,
+  normalizeGameMode,
+  normalizeIntermission,
+  normalizeNaLoucaInterval,
+  normalizeNaLoucaTarget,
+  normalizeOpeningMessage,
+  normalizePrizes,
+  normalizeRoundLabel,
+  normalizeSponsors,
+  resolveSmartRoundNumber,
+  validateRemoteCommand,
+} from '../src/utils/stageState.ts';
 import { recognizeBingoCardFromBase64 } from './cardOcr.ts';
 import { analyzeRoomFrame } from './liveVision.ts';
 import {
@@ -40,31 +62,21 @@ const VENV_PYTHON = path.join(PROJECT_ROOT, '.venv', 'bin', 'python3');
 const PIPER_SCRIPT = path.join(PROJECT_ROOT, 'scripts', 'piper_speak.py');
 const PIPER_MODEL_PATH = path.join(PROJECT_ROOT, 'models', 'piper', 'pt_BR-faber-medium.onnx');
 
-const STATE_DIR = path.join(os.homedir(), 'Library', 'Application Support', 'Bingo');
+const STATE_DIR = process.env.BINGO_STATE_DIR?.trim()
+  ? path.resolve(process.env.BINGO_STATE_DIR.trim())
+  : path.join(os.homedir(), 'Library', 'Application Support', 'Bingo');
 const STATE_FILE = path.join(STATE_DIR, 'state.json');
+const EVENT_DATA_FILE = path.join(STATE_DIR, 'event-data.json');
 
 const PORT = (() => {
   const parsed = Number.parseInt(process.env.PORT ?? '4173', 10);
   return Number.isFinite(parsed) && parsed > 0 && parsed < 65536 ? parsed : 4173;
 })();
 const HOST = '0.0.0.0';
-const SERVER_VERSION = '2.0.0';
+const SERVER_VERSION = '2.1.0';
 
 const VALID_GLOBE_THEMES = new Set<GlobeTheme>(['classic_brass', 'acrylic_tv', 'casino_royale']);
 const VALID_VOICES = new Set<VoiceId>(['pt-BR-AntonioNeural', 'pt-BR-FranciscaNeural', 'system']);
-const VALID_PATTERNS = new Set<BingoPatternId>([
-  'full_card',
-  'any_line',
-  'horizontal_line',
-  'vertical_line',
-  'diagonal',
-  'four_corners',
-  'letter_x',
-  'cross',
-  'letter_l',
-  'frame',
-  'custom',
-]);
 const VALID_PEDRA_STEPS = new Set<PedraMaiorState['step']>(['count', 'names', 'order', 'draw']);
 const VALID_PERSONALITIES = new Set<ShowmanPersonality>([
   'tv_classico',
@@ -83,9 +95,9 @@ const VALID_EVENT_THEMES = new Set<EventThemeId>([
 ]);
 
 export const DEFAULT_AI_SETTINGS: AISettings = {
-  showman_enabled: true,
+  showman_enabled: false,
   personality: 'tv_classico',
-  ticker_enabled: true,
+  ticker_enabled: false,
   voice_commands_enabled: false,
   speak_commentary: false,
   event_theme: 'classico',
@@ -95,7 +107,7 @@ export const DEFAULT_AI_SETTINGS: AISettings = {
   ollama_enabled: false,
   ollama_url: 'http://127.0.0.1:11434',
   ollama_model: 'gemma3:4b',
-  wake_word_enabled: true,
+  wake_word_enabled: false,
   wake_word: 'locutor',
   live_vision_enabled: false,
   live_vision_speak: false,
@@ -127,27 +139,6 @@ function createShuffledDeck(exclude?: ReadonlySet<number>): number[] {
     [deck[i], deck[j]] = [deck[j], deck[i]];
   }
   return deck;
-}
-
-function defaultCustomPattern(): boolean[][] {
-  return [
-    [true, true, true, true, true],
-    [true, false, false, false, true],
-    [true, false, true, false, true],
-    [true, false, false, false, true],
-    [true, true, true, true, true],
-  ];
-}
-
-function normalizeCustomPattern(raw: unknown): boolean[][] {
-  if (
-    Array.isArray(raw) &&
-    raw.length === 5 &&
-    raw.every((row) => Array.isArray(row) && row.length === 5)
-  ) {
-    return raw.map((row) => (row as unknown[]).map((cell) => Boolean(cell)));
-  }
-  return defaultCustomPattern();
 }
 
 function dedupeValidNumbers(input: unknown, exclude?: ReadonlySet<number>): number[] {
@@ -283,29 +274,29 @@ function normalizeAISettings(raw: unknown): AISettings {
 export function normalizeState(raw: unknown): BingoPersistedState {
   const obj = isPlainObject(raw) ? raw : {};
 
-  const hasDrawn = Array.isArray(obj.drawn);
-  const hasRemaining = Array.isArray(obj.remaining);
-
-  const drawn = hasDrawn ? dedupeValidNumbers(obj.drawn) : [];
+  const drawn = Array.isArray(obj.drawn) ? dedupeValidNumbers(obj.drawn) : [];
   const drawnSet = new Set<number>(drawn);
 
-  let remaining: number[];
-  if (hasRemaining) {
-    remaining = dedupeValidNumbers(obj.remaining, drawnSet);
-  } else {
-    remaining = createShuffledDeck(drawnSet);
+  // Always reconcile remaining against 1..75 \ drawn, preserving provided order when valid
+  const providedRemaining = Array.isArray(obj.remaining)
+    ? dedupeValidNumbers(obj.remaining, drawnSet)
+    : [];
+  const providedSet = new Set<number>(providedRemaining);
+  const missingRemaining: number[] = [];
+  for (let n = 1; n <= TOTAL_NUMBERS; n += 1) {
+    if (!drawnSet.has(n) && !providedSet.has(n)) {
+      missingRemaining.push(n);
+    }
   }
+  const remaining = [...providedRemaining, ...missingRemaining];
 
   const pending =
     isValidBallNumber(obj.pending) && !drawnSet.has(obj.pending) ? obj.pending : null;
 
   const explicitFinished = typeof obj.finished === 'boolean' ? obj.finished : null;
-  if (drawn.length === 0 && remaining.length === 0 && pending === null && explicitFinished !== true) {
-    remaining = createShuffledDeck();
-  }
 
   let current: number | null;
-  if (isValidBallNumber(obj.current)) {
+  if (isValidBallNumber(obj.current) && drawnSet.has(obj.current)) {
     current = obj.current;
   } else if (obj.current === null) {
     current = null;
@@ -331,10 +322,8 @@ export function normalizeState(raw: unknown): BingoPersistedState {
       ? (obj.globe_theme as GlobeTheme)
       : 'classic_brass';
 
-  const pattern_id: BingoPatternId =
-    typeof obj.pattern_id === 'string' && VALID_PATTERNS.has(obj.pattern_id as BingoPatternId)
-      ? (obj.pattern_id as BingoPatternId)
-      : 'full_card';
+  const active_patterns = normalizeActivePatterns(obj.active_patterns, obj.pattern_id);
+  const pattern_id = active_patterns[0];
 
   const card_seed =
     typeof obj.card_seed === 'string' && obj.card_seed.trim().length > 0
@@ -353,6 +342,19 @@ export function normalizeState(raw: unknown): BingoPersistedState {
 
   const round_configured =
     typeof obj.round_configured === 'boolean' ? obj.round_configured : drawn.length > 0;
+
+  const savedSessionDate =
+    typeof obj.event_session_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.event_session_date.trim())
+      ? obj.event_session_date.trim()
+      : undefined;
+  const todayKey = getLocalDateKey();
+  const smartRound = resolveSmartRoundNumber({
+    savedRoundNumber: round_number,
+    savedSessionDate,
+    todayKey,
+    drawnCount: drawn.length,
+    roundConfigured: round_configured,
+  });
 
   const total_prizes = Math.round(clampNumber(obj.total_prizes, 1, 20, 1));
   const current_prize_index = Math.round(clampNumber(obj.current_prize_index, 1, total_prizes, 1));
@@ -373,18 +375,54 @@ export function normalizeState(raw: unknown): BingoPersistedState {
     volume: clampNumber(obj.volume, 0, 1, 0.85),
     voice_id,
     globe_theme,
-    spin_duration: clampNumber(obj.spin_duration, 0.8, 10, 2.8),
+    spin_duration: clampNumber(obj.spin_duration, 1.8, 8, 3.4),
+    active_patterns,
     pattern_id,
-    custom_pattern: normalizeCustomPattern(obj.custom_pattern),
+    custom_pattern: normalizeCustomPattern(obj.custom_pattern as boolean[][] | undefined),
+    hdmi_keep_alive: typeof obj.hdmi_keep_alive === 'boolean' ? obj.hdmi_keep_alive : true,
     card_seed,
     event_title,
-    round_number,
+    round_number: smartRound,
     round_configured,
     total_prizes,
     current_prize_index,
     ai: normalizeAISettings(obj.ai),
+    prizes: normalizePrizes(obj.prizes, total_prizes),
+    event_logo: normalizeEventLogo(obj.event_logo),
+    sponsors: normalizeSponsors(obj.sponsors),
+    bgm_enabled: typeof obj.bgm_enabled === 'boolean' ? obj.bgm_enabled : false,
+    bgm_volume: clampNumber(obj.bgm_volume, 0, 1, 0.25),
+    intermission: normalizeIntermission(obj.intermission),
+    card_batch: normalizeCardBatch(obj.card_batch, card_seed),
+    game_mode: normalizeGameMode(obj.game_mode),
+    na_louca_interval: normalizeNaLoucaInterval(obj.na_louca_interval),
+    na_louca_target: normalizeNaLoucaTarget(obj.na_louca_target),
+    round_label: normalizeRoundLabel(obj.round_label),
+    is_extra_round: typeof obj.is_extra_round === 'boolean' ? obj.is_extra_round : false,
+    opening_message: normalizeOpeningMessage(obj.opening_message),
+    event_session_date: savedSessionDate ?? todayKey,
   };
 }
+
+function cleanupStaleTmpFiles(): void {
+  try {
+    if (!fs.existsSync(STATE_DIR)) return;
+    const prefix = `${path.basename(STATE_FILE)}.`;
+    for (const entry of fs.readdirSync(STATE_DIR)) {
+      if (entry.startsWith(prefix) && entry.endsWith('.tmp')) {
+        try {
+          fs.unlinkSync(path.join(STATE_DIR, entry));
+        } catch {
+          // ignore
+        }
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+cleanupStaleTmpFiles();
 
 function loadStateFromDisk(): BingoPersistedState {
   try {
@@ -398,19 +436,34 @@ function loadStateFromDisk(): BingoPersistedState {
     const parsed: unknown = JSON.parse(rawText);
     return normalizeState(parsed);
   } catch (err) {
-    console.warn(`[state] Failed to read ${STATE_FILE}, falling back to default state:`, err);
+    console.warn(`[state] Failed to read ${STATE_FILE}, backing up corrupt file and falling back to defaults:`, err);
+    try {
+      if (fs.existsSync(STATE_FILE)) {
+        fs.copyFileSync(STATE_FILE, `${STATE_FILE}.corrupt.${Date.now()}.bak`);
+      }
+    } catch {
+      // ignore backup failure
+    }
     return normalizeState({});
   }
 }
 
-function saveStateAtomically(state: BingoPersistedState): void {
+function writeJsonAtomically(targetFile: string, payloadObj: unknown): void {
   fs.mkdirSync(STATE_DIR, { recursive: true });
-  const tmpFile = `${STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
-  const payload = `${JSON.stringify(state, null, 2)}\n`;
+  const tmpFile = `${targetFile}.${process.pid}.${crypto.randomUUID()}.tmp`;
+  const payload = `${JSON.stringify(payloadObj, null, 2)}\n`;
+  let fd: number | null = null;
   try {
-    fs.writeFileSync(tmpFile, payload, { encoding: 'utf-8', mode: 0o644 });
-    fs.renameSync(tmpFile, STATE_FILE);
+    fd = fs.openSync(tmpFile, 'w', 0o644);
+    fs.writeSync(fd, payload, 0, 'utf-8');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpFile, targetFile);
   } catch (err) {
+    if (fd !== null) {
+      try { fs.closeSync(fd); } catch {}
+    }
     try {
       if (fs.existsSync(tmpFile)) {
         fs.unlinkSync(tmpFile);
@@ -420,6 +473,31 @@ function saveStateAtomically(state: BingoPersistedState): void {
     }
     throw err;
   }
+}
+
+function saveStateAtomically(state: BingoPersistedState): void {
+  writeJsonAtomically(STATE_FILE, state);
+}
+
+function loadEventDataFromDisk(): EventManagementData {
+  try {
+    if (!fs.existsSync(EVENT_DATA_FILE)) {
+      return normalizeEventManagementData({});
+    }
+    const rawText = fs.readFileSync(EVENT_DATA_FILE, 'utf-8');
+    if (!rawText.trim()) {
+      return normalizeEventManagementData({});
+    }
+    const parsed: unknown = JSON.parse(rawText);
+    return normalizeEventManagementData(parsed);
+  } catch (err) {
+    console.warn(`[event-data] Failed to read ${EVENT_DATA_FILE}, falling back to defaults:`, err);
+    return normalizeEventManagementData({});
+  }
+}
+
+function saveEventDataAtomically(data: EventManagementData): void {
+  writeJsonAtomically(EVENT_DATA_FILE, data);
 }
 
 // --- macOS `say` TTS process management ---
@@ -493,21 +571,26 @@ function getNetworkInfo() {
   candidates.sort((a, b) => a.priority - b.priority || a.address.localeCompare(b.address));
   const seen = new Set<string>();
   const lanUrls: string[] = [];
+  const lanRemoteUrls: string[] = [];
   for (const item of candidates) {
     if (!seen.has(item.address)) {
       seen.add(item.address);
       lanUrls.push(`http://${item.address}:${PORT}/tv`);
+      lanRemoteUrls.push(`http://${item.address}:${PORT}/remote`);
     }
   }
 
   const localUrl = `http://127.0.0.1:${PORT}`;
   const tvUrl = `http://127.0.0.1:${PORT}/tv`;
+  const remoteUrl = `http://127.0.0.1:${PORT}/remote`;
 
   return {
     port: PORT,
     localUrl,
     tvUrl,
+    remoteUrl,
     lanUrls,
+    lanRemoteUrls,
   };
 }
 
@@ -516,6 +599,55 @@ function getNetworkInfo() {
 const app = express();
 app.disable('x-powered-by');
 app.use(express.json({ limit: '12mb' }));
+
+const activeChildProcesses = new Set<ChildProcess>();
+const piperWavCache = new Map<string, Buffer>();
+
+function sanitizePin(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  return /^\d{4}$/.test(trimmed) ? trimmed : null;
+}
+
+let remotePin = sanitizePin(process.env.BINGO_REMOTE_PIN) ?? String(crypto.randomInt(1000, 10000));
+const remotePinAttempts = new Map<string, { count: number; resetAt: number }>();
+
+function verifyPinTimingSafe(candidate: unknown): boolean {
+  const clean = sanitizePin(candidate);
+  if (!clean) return false;
+  const a = Buffer.from(clean, 'utf8');
+  const b = Buffer.from(remotePin, 'utf8');
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+function checkRemotePinRateLimit(ip: string | undefined): boolean {
+  const key = ip || 'unknown';
+  const now = Date.now();
+  const entry = remotePinAttempts.get(key);
+  if (!entry || now > entry.resetAt) {
+    remotePinAttempts.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (entry.count >= 20) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+function isLocalAddress(ip: string | undefined): boolean {
+  if (!ip) return false;
+  return ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
+}
+
+function requireLocalhost(req: Request, res: Response, next: NextFunction): void {
+  const remote = req.socket?.remoteAddress;
+  if (!isLocalAddress(remote)) {
+    res.status(403).json({ ok: false, error: 'Acesso restrito ao computador operador local.' });
+    return;
+  }
+  next();
+}
 
 // Health check
 app.get('/api/health', (_req: Request, res: Response) => {
@@ -527,14 +659,60 @@ app.get('/api/network-info', (_req: Request, res: Response) => {
   res.json(getNetworkInfo());
 });
 
+// Remote control info & PIN management
+app.get('/api/remote/info', requireLocalhost, (_req: Request, res: Response) => {
+  const net = getNetworkInfo();
+  res.json({
+    pin: remotePin,
+    remoteUrl: net.remoteUrl,
+    lanRemoteUrls: net.lanRemoteUrls,
+    connectedCount: countRemoteClients(),
+  });
+});
+
+app.post('/api/remote/pin', requireLocalhost, (req: Request, res: Response) => {
+  const body = isPlainObject(req.body) ? req.body : {};
+  const requestedPin = body.pin !== undefined ? sanitizePin(body.pin) : null;
+  if (body.pin !== undefined && !requestedPin) {
+    res.status(400).json({ ok: false, error: 'O PIN deve ter exatamente 4 dígitos.' });
+    return;
+  }
+  remotePin = requestedPin ?? String(crypto.randomInt(1000, 10000));
+  for (const client of wss.clients) {
+    const tracked = client as TrackedWebSocket;
+    if (tracked.role === 'remote' && tracked.readyState === WebSocket.OPEN) {
+      try {
+        tracked.close(4002, 'PIN alterado pelo operador');
+      } catch {
+        // ignore
+      }
+    }
+  }
+  broadcastRemoteClientCount();
+  res.json({ ok: true, pin: remotePin });
+});
+
+app.post('/api/remote/verify-pin', (req: Request, res: Response) => {
+  if (!checkRemotePinRateLimit(req.socket?.remoteAddress)) {
+    res.status(429).json({ ok: false, error: 'Muitas tentativas. Aguarde 1 minuto.' });
+    return;
+  }
+  const body = isPlainObject(req.body) ? req.body : {};
+  if (!verifyPinTimingSafe(body.pin)) {
+    res.status(401).json({ ok: false, error: 'PIN incorreto.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
 // Load persisted state (backwards compatible with legacy state.json)
 app.get('/api/state', (_req: Request, res: Response) => {
   const state = loadStateFromDisk();
   res.json(state);
 });
 
-// Validate, normalize, and atomically save state
-app.put('/api/state', (req: Request, res: Response) => {
+// Validate, normalize, and atomically save state (Operator local only)
+app.put('/api/state', requireLocalhost, (req: Request, res: Response) => {
   if (!isPlainObject(req.body)) {
     res.status(400).json({ ok: false, error: 'Invalid state payload: expected JSON object' });
     return;
@@ -550,8 +728,29 @@ app.put('/api/state', (req: Request, res: Response) => {
   }
 });
 
+// Event management persistence (winners, combos, expenses, PIX keys, audit log)
+app.get('/api/event-data', requireLocalhost, (_req: Request, res: Response) => {
+  res.json(loadEventDataFromDisk());
+});
+
+app.put('/api/event-data', requireLocalhost, (req: Request, res: Response) => {
+  if (!isPlainObject(req.body)) {
+    res.status(400).json({ ok: false, error: 'Invalid event-data payload: expected JSON object' });
+    return;
+  }
+
+  try {
+    const normalized = normalizeEventManagementData(req.body);
+    saveEventDataAtomically(normalized);
+    res.json({ ok: true, data: normalized });
+  } catch (err) {
+    console.error('[event-data] Failed to persist event data:', err);
+    res.status(500).json({ ok: false, error: 'Failed to save event data' });
+  }
+});
+
 // Optional macOS `say` fallback TTS (injection-safe: spawn with shell: false and `--` delimiter)
-app.post('/api/say', (req: Request, res: Response) => {
+app.post('/api/say', requireLocalhost, (req: Request, res: Response) => {
   if (process.platform !== 'darwin') {
     res.status(501).json({ ok: false, error: 'macOS say is only available on darwin' });
     return;
@@ -565,6 +764,7 @@ app.post('/api/say', (req: Request, res: Response) => {
   }
 
   const voice = sanitizeSayVoice(body.voice) ?? 'Luciana';
+  const vol = clampNumber(body.volume, 0, 1, 0.85);
   const args: string[] = ['-v', voice];
 
   if (typeof body.rate === 'number' && Number.isFinite(body.rate)) {
@@ -572,21 +772,29 @@ app.post('/api/say', (req: Request, res: Response) => {
     args.push('-r', String(rate));
   }
 
-  args.push('--', text);
+  // Embedded speech controls apply app volume & brief lead-in silence for HDMI receivers
+  const spokenPayload = `[[volm ${vol.toFixed(2)}]] [[slnc 180]] ${text}`;
+  args.push('--', spokenPayload);
 
   stopCurrentSay();
 
   const child = spawn('say', args, {
     shell: false,
-    stdio: 'ignore',
+    stdio: ['ignore', 'ignore', 'pipe'],
   });
 
   activeSayProcess = child;
+  activeChildProcesses.add(child);
+  let stderr = '';
+  child.stderr?.on('data', (chunk: Buffer) => {
+    if (stderr.length < 1024) stderr += chunk.toString('utf-8');
+  });
 
   let settled = false;
   const finish = (status: number, payload: Record<string, unknown>) => {
     if (settled) return;
     settled = true;
+    activeChildProcesses.delete(child);
     if (activeSayProcess === child) {
       activeSayProcess = null;
       activeSayResolve = null;
@@ -613,18 +821,19 @@ app.post('/api/say', (req: Request, res: Response) => {
     if (code === 0) {
       finish(200, { ok: true, interrupted: false });
     } else {
+      console.error(`[say] Exited with code ${code ?? 'unknown'}:`, stderr.trim());
       finish(500, { ok: false, error: `say exited with code ${code ?? 'unknown'}` });
     }
   });
 });
 
-app.post('/api/say/stop', (_req: Request, res: Response) => {
+app.post('/api/say/stop', requireLocalhost, (_req: Request, res: Response) => {
   stopCurrentSay();
   res.json({ ok: true });
 });
 
 // 100% offline Apple Vision Bingo Card OCR
-app.post('/api/ocr/card', async (req: Request, res: Response) => {
+app.post('/api/ocr/card', requireLocalhost, async (req: Request, res: Response) => {
   if (process.platform !== 'darwin') {
     res.status(501).json({
       ok: false,
@@ -683,7 +892,7 @@ app.post('/api/ocr/card', async (req: Request, res: Response) => {
 });
 
 // 2-Layer 100% Offline Room Vision (Layer 1: Apple Vision Neural Engine, Layer 2: App-Managed Ollama gemma3:4b)
-app.post('/api/vision/analyze', async (req: Request, res: Response) => {
+app.post('/api/vision/analyze', requireLocalhost, async (req: Request, res: Response) => {
   if (process.platform !== 'darwin') {
     res.status(501).json({
       ok: false,
@@ -714,10 +923,18 @@ app.post('/api/vision/analyze', async (req: Request, res: Response) => {
   }
 
   const rawCtx = isPlainObject(body.gameContext) ? body.gameContext : undefined;
+  const currentBallStr =
+    typeof rawCtx?.currentBall === 'number'
+      ? String(rawCtx.currentBall)
+      : typeof rawCtx?.currentBall === 'string'
+        ? rawCtx.currentBall
+        : typeof rawCtx?.lastBall === 'string'
+          ? rawCtx.lastBall
+          : undefined;
   const gameContext = rawCtx
     ? {
         drawnCount: typeof rawCtx.drawnCount === 'number' ? rawCtx.drawnCount : undefined,
-        lastBall: typeof rawCtx.lastBall === 'string' ? rawCtx.lastBall : undefined,
+        lastBall: currentBallStr,
         eventTitle: typeof rawCtx.eventTitle === 'string' ? rawCtx.eventTitle : undefined,
         prize: typeof rawCtx.prize === 'string' ? rawCtx.prize : undefined,
       }
@@ -747,11 +964,21 @@ function sanitizePiperText(input: unknown): string | null {
   return cleaned.length > 0 ? cleaned : null;
 }
 
-app.post('/api/tts/piper', async (req: Request, res: Response) => {
+app.post('/api/tts/piper', requireLocalhost, async (req: Request, res: Response) => {
   const body = isPlainObject(req.body) ? req.body : {};
   const text = sanitizePiperText(body.text);
   if (!text) {
     res.status(400).json({ ok: false, error: 'Missing or invalid text' });
+    return;
+  }
+
+  const cachedWav = piperWavCache.get(text);
+  if (cachedWav) {
+    piperWavCache.delete(text);
+    piperWavCache.set(text, cachedWav);
+    res.setHeader('Content-Type', 'audio/wav');
+    res.setHeader('Cache-Control', 'no-store');
+    res.status(200).send(cachedWav);
     return;
   }
 
@@ -761,6 +988,19 @@ app.post('/api/tts/piper', async (req: Request, res: Response) => {
   }
 
   const tmpWavPath = path.join(os.tmpdir(), `bingo-piper-${crypto.randomUUID()}.wav`);
+  let childProc: ChildProcess | null = null;
+  let aborted = false;
+
+  const onReqClose = () => {
+    aborted = true;
+    if (childProc && !childProc.killed && childProc.exitCode === null) {
+      try {
+        childProc.kill('SIGKILL');
+      } catch {}
+    }
+  };
+  req.on('close', onReqClose);
+
   try {
     await new Promise<void>((resolve, reject) => {
       const child = spawn(VENV_PYTHON, [PIPER_SCRIPT, '--model', PIPER_MODEL_PATH, '--output', tmpWavPath], {
@@ -768,6 +1008,8 @@ app.post('/api/tts/piper', async (req: Request, res: Response) => {
         shell: false,
         stdio: ['pipe', 'ignore', 'pipe'],
       });
+      childProc = child;
+      activeChildProcesses.add(child);
 
       let stderr = '';
       child.stderr.on('data', (chunk: Buffer) => {
@@ -787,11 +1029,17 @@ app.post('/api/tts/piper', async (req: Request, res: Response) => {
 
       child.once('error', (err) => {
         clearTimeout(timer);
+        activeChildProcesses.delete(child);
         reject(err);
       });
 
       child.once('exit', (code) => {
         clearTimeout(timer);
+        activeChildProcesses.delete(child);
+        if (aborted) {
+          reject(new Error('Piper TTS aborted by client'));
+          return;
+        }
         if (code === 0) {
           resolve();
         } else {
@@ -805,22 +1053,32 @@ app.post('/api/tts/piper', async (req: Request, res: Response) => {
       child.stdin.end(text, 'utf-8');
     });
 
+    if (aborted) return;
+
     const wavBuffer = await fsp.readFile(tmpWavPath);
     if (wavBuffer.length === 0) {
       res.status(500).json({ ok: false, error: 'Piper produced an empty WAV file' });
       return;
     }
 
+    piperWavCache.set(text, wavBuffer);
+    if (piperWavCache.size > 40) {
+      const oldest = piperWavCache.keys().next().value;
+      if (oldest) piperWavCache.delete(oldest);
+    }
+
     res.setHeader('Content-Type', 'audio/wav');
     res.setHeader('Cache-Control', 'no-store');
     res.status(200).send(wavBuffer);
   } catch (err) {
+    if (aborted) return;
     const message = err instanceof Error ? err.message : 'Piper TTS synthesis failed';
     console.error('[piper] Synthesis error:', message);
     if (!res.headersSent) {
       res.status(500).json({ ok: false, error: message });
     }
   } finally {
+    req.off('close', onReqClose);
     await fsp.unlink(tmpWavPath).catch(() => {
       // ignore temp cleanup errors
     });
@@ -828,7 +1086,7 @@ app.post('/api/tts/piper', async (req: Request, res: Response) => {
 });
 
 // Check local-only Ollama availability & installed models (supports lazy autoStart of app-managed bin/ollama)
-app.post('/api/ai/ollama/status', async (req: Request, res: Response) => {
+app.post('/api/ai/ollama/status', requireLocalhost, async (req: Request, res: Response) => {
   const body = isPlainObject(req.body) ? req.body : {};
   const url = typeof body.url === 'string' ? body.url : undefined;
   if (body.autoStart === true) {
@@ -839,7 +1097,7 @@ app.post('/api/ai/ollama/status', async (req: Request, res: Response) => {
 });
 
 // Proxy commentary generation to local Ollama with graceful offline fallback
-app.post('/api/ai/commentary', async (req: Request, res: Response) => {
+app.post('/api/ai/commentary', requireLocalhost, async (req: Request, res: Response) => {
   const body = isPlainObject(req.body) ? req.body : {};
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
 
@@ -951,7 +1209,7 @@ return didAct
   });
 }
 
-app.post('/api/window/:action', async (req: Request, res: Response) => {
+app.post('/api/window/:action', requireLocalhost, async (req: Request, res: Response) => {
   const action = req.params.action;
   if (action !== 'minimize' && action !== 'maximize' && action !== 'close') {
     res.status(400).json({ ok: false, error: 'Invalid window action' });
@@ -969,6 +1227,21 @@ app.post('/api/window/:action', async (req: Request, res: Response) => {
 // Unknown API routes return JSON 404
 app.use('/api', (_req: Request, res: Response) => {
   res.status(404).json({ ok: false, error: 'API endpoint not found' });
+});
+
+// Express JSON error middleware (handles invalid JSON, >12mb payloads, etc.)
+app.use((err: unknown, req: Request, res: Response, next: NextFunction) => {
+  if (req.path.startsWith('/api')) {
+    const status = typeof (err as { status?: unknown })?.status === 'number'
+      ? (err as { status: number }).status
+      : 500;
+    const message = err instanceof Error ? err.message : 'Internal server error';
+    if (!res.headersSent) {
+      res.status(status).json({ ok: false, error: message });
+    }
+    return;
+  }
+  next(err);
 });
 
 // Static assets: public/ (voices, icons, etc.) and dist/ (Vite production bundle)
@@ -999,10 +1272,55 @@ const server = http.createServer(app);
 
 interface TrackedWebSocket extends WebSocket {
   isAlive?: boolean;
+  role?: 'controller' | 'tv' | 'remote';
 }
 
-const wss = new WebSocketServer({ server, path: '/ws' });
+const wss = new WebSocketServer({ server, path: '/ws', maxPayload: 1024 * 1024 });
 let lastSyncPayload: TVSyncState | null = null;
+
+function countTVClients(): number {
+  let count = 0;
+  for (const client of wss.clients) {
+    const tracked = client as TrackedWebSocket;
+    if (tracked.readyState === WebSocket.OPEN && tracked.role === 'tv') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function countRemoteClients(): number {
+  let count = 0;
+  for (const client of wss.clients) {
+    const tracked = client as TrackedWebSocket;
+    if (tracked.readyState === WebSocket.OPEN && tracked.role === 'remote') {
+      count += 1;
+    }
+  }
+  return count;
+}
+
+function broadcastToControllers(message: WSMessage): void {
+  const serialized = JSON.stringify(message);
+  for (const client of wss.clients) {
+    const tracked = client as TrackedWebSocket;
+    if (tracked.readyState === WebSocket.OPEN && tracked.role === 'controller') {
+      try {
+        tracked.send(serialized);
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+function broadcastTVClientCount(): void {
+  broadcastToControllers({ type: 'tv_clients', payload: { count: countTVClients() } });
+}
+
+function broadcastRemoteClientCount(): void {
+  broadcastToControllers({ type: 'remote_clients', payload: { count: countRemoteClients() } });
+}
 
 function safeSend(client: WebSocket, message: WSMessage): void {
   if (client.readyState === WebSocket.OPEN) {
@@ -1034,20 +1352,43 @@ wss.on('connection', (ws: TrackedWebSocket, req) => {
     ws.isAlive = true;
   });
 
-  // Check if client identified itself as controller; otherwise (TV or unspecified) send latest sync
-  let role = '';
+  // Only allow controller role from loopback host; remote requires valid PIN; others are TV viewers
+  let requestedRole = '';
+  let providedPin = '';
   try {
     const parsedUrl = new URL(req.url ?? '/ws', `http://127.0.0.1:${PORT}`);
-    role = parsedUrl.searchParams.get('role') ?? '';
+    requestedRole = parsedUrl.searchParams.get('role') ?? '';
+    providedPin = parsedUrl.searchParams.get('pin') ?? '';
   } catch {
     // ignore URL parse errors
   }
 
-  if (role !== 'controller') {
+  const remoteIp = req.socket?.remoteAddress;
+  if (requestedRole === 'remote') {
+    if (!verifyPinTimingSafe(providedPin)) {
+      ws.close(4001, 'PIN inválido');
+      return;
+    }
+    ws.role = 'remote';
     if (lastSyncPayload !== null) {
       safeSend(ws, { type: 'sync', payload: lastSyncPayload });
     } else {
       broadcastToOthers(ws, { type: 'request_sync' });
+    }
+    broadcastRemoteClientCount();
+  } else {
+    ws.role = requestedRole === 'controller' && isLocalAddress(remoteIp) ? 'controller' : 'tv';
+
+    if (ws.role === 'tv') {
+      if (lastSyncPayload !== null) {
+        safeSend(ws, { type: 'sync', payload: lastSyncPayload });
+      } else {
+        broadcastToOthers(ws, { type: 'request_sync' });
+      }
+      broadcastTVClientCount();
+    } else {
+      safeSend(ws, { type: 'tv_clients', payload: { count: countTVClients() } });
+      safeSend(ws, { type: 'remote_clients', payload: { count: countRemoteClients() } });
     }
   }
 
@@ -1068,16 +1409,52 @@ wss.on('connection', (ws: TrackedWebSocket, req) => {
 
     switch (message.type) {
       case 'sync': {
-        if (isPlainObject(message.payload)) {
-          lastSyncPayload = message.payload as TVSyncState;
-          broadcastToOthers(ws, message);
+        if (ws.role !== 'controller') return;
+        if (isPlainObject(message.payload) && isPlainObject(message.payload.state)) {
+          const normalizedPayload: TVSyncState = {
+            ...(message.payload as TVSyncState),
+            state: normalizeState(message.payload.state),
+          };
+          lastSyncPayload = normalizedPayload;
+          broadcastToOthers(ws, { type: 'sync', payload: normalizedPayload });
         }
         break;
       }
       case 'draw_trigger':
       case 'pedra_draw_trigger': {
+        if (ws.role !== 'controller') return;
         if (isPlainObject(message.payload)) {
           broadcastToOthers(ws, message);
+        }
+        break;
+      }
+      case 'remote_command': {
+        if (ws.role !== 'remote') return;
+        const cmd = validateRemoteCommand(message.payload);
+        if (!cmd) return;
+        let delivered = 0;
+        const serialized = JSON.stringify({ type: 'remote_command', payload: cmd } satisfies WSMessage);
+        for (const client of wss.clients) {
+          const tracked = client as TrackedWebSocket;
+          if (tracked.readyState === WebSocket.OPEN && tracked.role === 'controller') {
+            try {
+              tracked.send(serialized);
+              delivered += 1;
+            } catch {
+              // ignore
+            }
+          }
+        }
+        if (delivered === 0) {
+          safeSend(ws, {
+            type: 'remote_ack',
+            payload: { ok: false, action: cmd.action, message: 'Estúdio operador desconectado' },
+          });
+        } else {
+          safeSend(ws, {
+            type: 'remote_ack',
+            payload: { ok: true, action: cmd.action },
+          });
         }
         break;
       }
@@ -1085,12 +1462,19 @@ wss.on('connection', (ws: TrackedWebSocket, req) => {
         if (lastSyncPayload !== null) {
           safeSend(ws, { type: 'sync', payload: lastSyncPayload });
         }
-        // Also ask connected controllers so the freshest live state is pushed
         broadcastToOthers(ws, { type: 'request_sync' });
         break;
       }
       default:
         break;
+    }
+  });
+
+  ws.on('close', () => {
+    if (ws.role === 'tv') {
+      broadcastTVClientCount();
+    } else if (ws.role === 'remote') {
+      broadcastRemoteClientCount();
     }
   });
 
@@ -1121,20 +1505,42 @@ wss.on('close', () => {
   clearInterval(heartbeatInterval);
 });
 
-function shutdown(signal: string): void {
+let isShuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (isShuttingDown) return;
+  isShuttingDown = true;
   console.log(`[server] Received ${signal}, shutting down...`);
   stopCurrentSay();
-  stopManagedOllama();
+  for (const child of activeChildProcesses) {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+  }
+  activeChildProcesses.clear();
   clearInterval(heartbeatInterval);
+
+  const forceExit = setTimeout(() => process.exit(0), 3000);
+  forceExit.unref();
+
+  await stopManagedOllama();
   wss.close();
   server.close(() => {
+    clearTimeout(forceExit);
     process.exit(0);
   });
-  setTimeout(() => process.exit(0), 2000).unref();
 }
 
-process.on('SIGINT', () => shutdown('SIGINT'));
-process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => { void shutdown('SIGINT'); });
+process.on('SIGTERM', () => { void shutdown('SIGTERM'); });
+
+server.on('error', (err: NodeJS.ErrnoException) => {
+  if (err.code === 'EADDRINUSE') {
+    console.error(`[server] Port ${PORT} is already in use (EADDRINUSE).`);
+  } else {
+    console.error('[server] HTTP server error:', err);
+  }
+  process.exit(1);
+});
 
 server.listen(PORT, HOST, () => {
   const net = getNetworkInfo();

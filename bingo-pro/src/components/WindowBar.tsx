@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Copy, Minus, Square, X } from 'lucide-react';
 import { audioEngine } from '../audio';
 
@@ -20,6 +20,7 @@ interface WindowBarProps {
   activeViewLabel: string;
   isFullscreen: boolean;
   isTV?: boolean;
+  drawnCount?: number;
   onToggleFullscreen: () => void;
 }
 
@@ -47,10 +48,13 @@ export const WindowBar: React.FC<WindowBarProps> = ({
   activeViewLabel,
   isFullscreen,
   isTV = false,
+  drawnCount = 0,
   onToggleFullscreen,
 }) => {
   const [nativeFullscreen, setNativeFullscreen] = useState(false);
   const [isMaximizedFallback, setIsMaximizedFallback] = useState(false);
+  const [closeArmed, setCloseArmed] = useState(false);
+  const closeArmTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
     const onNativeFs = (e: Event) => {
@@ -58,11 +62,16 @@ export const WindowBar: React.FC<WindowBarProps> = ({
       setNativeFullscreen(Boolean(custom.detail?.isFullscreen));
     };
     window.addEventListener('bingo-native-fullscreen', onNativeFs);
-    return () => window.removeEventListener('bingo-native-fullscreen', onNativeFs);
+    return () => {
+      window.removeEventListener('bingo-native-fullscreen', onNativeFs);
+      if (closeArmTimerRef.current !== null) {
+        window.clearTimeout(closeArmTimerRef.current);
+      }
+    };
   }, []);
 
   const handleMinimize = useCallback(async () => {
-    audioEngine.playClick();
+    if (!isTV) audioEngine.playClick();
     const native = getNativeBridge();
     if (native) {
       native.postMessage({ action: 'minimize' });
@@ -79,7 +88,7 @@ export const WindowBar: React.FC<WindowBarProps> = ({
   }, [isTV]);
 
   const handleExpand = useCallback(async () => {
-    audioEngine.playClick();
+    if (!isTV) audioEngine.playClick();
     const native = getNativeBridge();
     if (native) {
       native.postMessage({ action: 'toggleExpand' });
@@ -106,8 +115,22 @@ export const WindowBar: React.FC<WindowBarProps> = ({
   }, [isTV, onToggleFullscreen]);
 
   const handleClose = useCallback(async () => {
-    audioEngine.stopSpeech();
-    audioEngine.setCageSpinIntensity(0);
+    if (!isTV && drawnCount > 0 && !closeArmed) {
+      audioEngine.playClick();
+      setCloseArmed(true);
+      if (closeArmTimerRef.current !== null) window.clearTimeout(closeArmTimerRef.current);
+      closeArmTimerRef.current = window.setTimeout(() => {
+        setCloseArmed(false);
+        closeArmTimerRef.current = null;
+      }, 3000);
+      return;
+    }
+
+    setCloseArmed(false);
+    if (!isTV) {
+      audioEngine.stopSpeech();
+      audioEngine.setCageSpinIntensity(0);
+    }
     const native = getNativeBridge();
     if (native) {
       native.postMessage({ action: 'close' });
@@ -121,10 +144,9 @@ export const WindowBar: React.FC<WindowBarProps> = ({
         // Ignore browser restriction
       }
     }
-  }, [isTV]);
+  }, [isTV, drawnCount, closeArmed]);
 
   const handleBarMouseDown = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    // Allow dragging the native macOS window from the empty titlebar area
     if (e.button !== 0) return;
     if ((e.target as HTMLElement).closest('button')) return;
     const native = getNativeBridge();
@@ -145,8 +167,7 @@ export const WindowBar: React.FC<WindowBarProps> = ({
 
   return (
     <div
-      className="winbar"
-      role="banner"
+      className={`winbar ${isTV && expanded ? 'winbar--tv-fs' : ''}`}
       aria-label="Controles da Janela"
       onMouseDown={handleBarMouseDown}
       onDoubleClick={handleBarDoubleClick}
@@ -173,7 +194,7 @@ export const WindowBar: React.FC<WindowBarProps> = ({
           type="button"
           className="winbar-btn winbar-btn--max"
           onClick={handleExpand}
-          title={expanded ? 'Restaurar janela' : 'Expandir / Tela Cheia'}
+          title={expanded ? 'Restaurar janela' : 'Expandir / Tela Cheia (F)'}
           aria-label={expanded ? 'Restaurar janela' : 'Expandir janela'}
         >
           {expanded ? <Copy size={12} strokeWidth={2.2} /> : <Square size={12} strokeWidth={2.2} />}
@@ -181,12 +202,18 @@ export const WindowBar: React.FC<WindowBarProps> = ({
 
         <button
           type="button"
-          className="winbar-btn winbar-btn--close"
+          className={`winbar-btn winbar-btn--close ${closeArmed ? 'is-armed' : ''}`}
           onClick={handleClose}
-          title={isTV ? 'Fechar Tela TV' : 'Sair do Bingo Pro'}
+          title={
+            isTV
+              ? 'Fechar Tela TV'
+              : closeArmed
+                ? 'Clique novamente para encerrar o evento'
+                : 'Sair do Bingo Pro'
+          }
           aria-label={isTV ? 'Fechar Tela TV' : 'Sair do Bingo Pro'}
         >
-          <X size={14} strokeWidth={2.4} />
+          {closeArmed ? <span className="winbar-confirm-txt">Sair?</span> : <X size={14} strokeWidth={2.4} />}
         </button>
       </div>
     </div>

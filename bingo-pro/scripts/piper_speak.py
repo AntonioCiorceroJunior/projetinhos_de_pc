@@ -7,7 +7,6 @@ import os
 import sys
 import warnings
 import wave
-from pathlib import Path
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -16,7 +15,7 @@ try:
 except ImportError:
     from piper.voice import PiperVoice  # type: ignore
 
-DEFAULT_MODEL_PATH = str(Path(__file__).resolve().parents[1] / "models" / "piper" / "pt_BR-faber-medium.onnx")
+DEFAULT_MODEL_PATH = "/Users/a.ciorcero/bingo-pro/models/piper/pt_BR-faber-medium.onnx"
 
 
 def main() -> int:

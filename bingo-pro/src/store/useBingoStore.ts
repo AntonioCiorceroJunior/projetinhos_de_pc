@@ -2,25 +2,98 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { audioEngine } from '../audio';
 import {
   AISettings,
+  AuditEventType,
+  AuditLogEntry,
   BingoPatternId,
   BingoPersistedState,
+  ComboSaleItem,
+  EventManagementData,
   EventThemeId,
+  ExpenseCategory,
+  GameMode,
   GlobeTheme,
+  IntermissionState,
+  IssuedCardBatch,
+  MiniGameState,
+  MiniGameTab,
   numberToLetter,
   PEDRA_COUNT_MAX,
   PedraMaiorState,
+  RemoteCommandPayload,
+  RoundPrizeItem,
   ShowmanPersonality,
+  SoundboardEffect,
+  SponsorItem,
   TOTAL_NUMBERS,
   TVSyncState,
   VoiceId,
+  WinnerRecord,
   WSMessage,
 } from '../types';
-import { createDefaultCustomPattern, normalizeCustomPattern } from '../utils/patterns';
+import {
+  DEFAULT_EVENT_MANAGEMENT_DATA,
+  expireStaleReservations,
+  generateComboBatch,
+  MAX_AUDIT_ENTRIES,
+  normalizeEventManagementData,
+} from '../utils/eventManagement';
+import { getEventTheme } from '../ai/eventThemes';
+import {
+  DEFAULT_CARD_BATCH,
+  DEFAULT_INTERMISSION,
+  DEFAULT_OPENING_MESSAGE,
+  formatNaLoucaLabel,
+  getCurrentPrizeInfo,
+  getLocalDateKey,
+  normalizeCardBatch,
+  normalizeEventLogo,
+  normalizeGameMode,
+  normalizeIntermission,
+  normalizeNaLoucaInterval,
+  normalizeNaLoucaTarget,
+  normalizeOpeningMessage,
+  normalizePrizes,
+  normalizeRoundLabel,
+  normalizeSponsors,
+  resolveSmartRoundNumber,
+} from '../utils/stageState';
+import { computePorUmaBolaStats } from '../utils/porUmaBola';
+import {
+  createBichoEntries,
+  createNamesEntries,
+  DEFAULT_MINI_GAME_STATE,
+  pickNextNaLoucaPattern,
+  pickRandomEligibleIndex,
+} from '../utils/miniGames';
+import {
+  BUILTIN_PATTERN_IDS,
+  createDefaultCustomPattern,
+  formatActivePatternsSummary,
+  getPatternSafe,
+  normalizeActivePatterns,
+  normalizeCustomPattern,
+} from '../utils/patterns';
 
 const LOCAL_STORAGE_KEY = 'bingo-pro-state-v1';
+const EVENT_DATA_STORAGE_KEY = 'bingo-pro-event-data-v1';
 const BROADCAST_CHANNEL_NAME = 'bingo-pro-sync';
 
-export type CardsModalTab = 'scan' | 'manual';
+export type CardsModalTab = 'verify_id' | 'generate' | 'scan' | 'manual';
+
+export interface RoundSetupCustomOptions {
+  roundNumber?: number;
+  eventTitle?: string;
+  eventSubtitle?: string;
+  eventHonoree?: string;
+  eventTheme?: EventThemeId;
+  eventLogo?: string;
+  roundLabel?: string;
+  isExtraRound?: boolean;
+  openingMessage?: string;
+  gameMode?: GameMode;
+  naLoucaInterval?: number;
+  naLoucaTarget?: number;
+}
 
 export const DEFAULT_AI_SETTINGS: AISettings = {
   showman_enabled: false,
@@ -171,8 +244,10 @@ export function createDefaultState(): BingoPersistedState {
     voice_id: 'pt-BR-AntonioNeural',
     globe_theme: 'classic_brass',
     spin_duration: 3.4,
+    active_patterns: ['full_card'],
     pattern_id: 'full_card',
     custom_pattern: createDefaultCustomPattern(),
+    hdmi_keep_alive: true,
     card_seed: 'BINGO-2026',
     event_title: 'BINGO',
     round_number: 1,
@@ -180,6 +255,20 @@ export function createDefaultState(): BingoPersistedState {
     total_prizes: 1,
     current_prize_index: 1,
     ai: { ...DEFAULT_AI_SETTINGS },
+    prizes: normalizePrizes([], 1),
+    event_logo: '',
+    sponsors: [],
+    bgm_enabled: false,
+    bgm_volume: 0.25,
+    intermission: { ...DEFAULT_INTERMISSION },
+    card_batch: { ...DEFAULT_CARD_BATCH },
+    game_mode: 'normal',
+    na_louca_interval: 5,
+    na_louca_target: 5,
+    round_label: '',
+    is_extra_round: false,
+    opening_message: DEFAULT_OPENING_MESSAGE,
+    event_session_date: getLocalDateKey(),
   };
 }
 
@@ -265,6 +354,19 @@ function normalizeLoadedState(raw: unknown): BingoPersistedState {
   const round_configured =
     typeof obj.round_configured === 'boolean' ? obj.round_configured : cleanDrawn.length > 0;
 
+  const savedSessionDate =
+    typeof obj.event_session_date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.event_session_date.trim())
+      ? obj.event_session_date.trim()
+      : undefined;
+  const todayKey = getLocalDateKey();
+  const smartRoundNumber = resolveSmartRoundNumber({
+    savedRoundNumber: round_number,
+    savedSessionDate,
+    todayKey,
+    drawnCount: cleanDrawn.length,
+    roundConfigured: round_configured,
+  });
+
   const total_prizes =
     typeof obj.total_prizes === 'number' && Number.isFinite(obj.total_prizes)
       ? Math.max(1, Math.min(20, Math.round(obj.total_prizes)))
@@ -274,6 +376,8 @@ function normalizeLoadedState(raw: unknown): BingoPersistedState {
     typeof obj.current_prize_index === 'number' && Number.isFinite(obj.current_prize_index)
       ? Math.max(1, Math.min(total_prizes, Math.round(obj.current_prize_index)))
       : defaults.current_prize_index;
+
+  const active_patterns = normalizeActivePatterns(obj.active_patterns, obj.pattern_id);
 
   return {
     remaining: cleanRemaining,
@@ -308,33 +412,36 @@ function normalizeLoadedState(raw: unknown): BingoPersistedState {
       typeof obj.spin_duration === 'number'
         ? Math.max(2.5, Math.min(6.0, obj.spin_duration))
         : defaults.spin_duration,
-    pattern_id: isValidPatternId(obj.pattern_id) ? obj.pattern_id : defaults.pattern_id,
+    active_patterns,
+    pattern_id: active_patterns[0],
     custom_pattern: normalizeCustomPattern(obj.custom_pattern),
+    hdmi_keep_alive: typeof obj.hdmi_keep_alive === 'boolean' ? obj.hdmi_keep_alive : defaults.hdmi_keep_alive,
     card_seed: typeof obj.card_seed === 'string' && obj.card_seed.trim() ? obj.card_seed : defaults.card_seed,
     event_title:
       typeof obj.event_title === 'string' && obj.event_title.trim() ? obj.event_title : defaults.event_title,
-    round_number,
+    round_number: smartRoundNumber,
     round_configured,
     total_prizes,
     current_prize_index,
     ai: normalizeAISettings(obj.ai),
+    prizes: normalizePrizes(obj.prizes, total_prizes),
+    event_logo: normalizeEventLogo(obj.event_logo),
+    sponsors: normalizeSponsors(obj.sponsors),
+    bgm_enabled: typeof obj.bgm_enabled === 'boolean' ? obj.bgm_enabled : defaults.bgm_enabled,
+    bgm_volume:
+      typeof obj.bgm_volume === 'number' && Number.isFinite(obj.bgm_volume)
+        ? Math.max(0, Math.min(1, obj.bgm_volume))
+        : defaults.bgm_volume,
+    intermission: normalizeIntermission(obj.intermission),
+    card_batch: normalizeCardBatch(obj.card_batch, typeof obj.card_seed === 'string' ? obj.card_seed : defaults.card_seed),
+    game_mode: normalizeGameMode(obj.game_mode),
+    na_louca_interval: normalizeNaLoucaInterval(obj.na_louca_interval),
+    na_louca_target: normalizeNaLoucaTarget(obj.na_louca_target),
+    round_label: normalizeRoundLabel(obj.round_label),
+    is_extra_round: typeof obj.is_extra_round === 'boolean' ? obj.is_extra_round : false,
+    opening_message: normalizeOpeningMessage(obj.opening_message),
+    event_session_date: savedSessionDate ?? todayKey,
   };
-}
-
-function isValidPatternId(v: unknown): v is BingoPatternId {
-  return (
-    v === 'full_card' ||
-    v === 'any_line' ||
-    v === 'horizontal_line' ||
-    v === 'vertical_line' ||
-    v === 'diagonal' ||
-    v === 'four_corners' ||
-    v === 'letter_x' ||
-    v === 'cross' ||
-    v === 'letter_l' ||
-    v === 'frame' ||
-    v === 'custom'
-  );
 }
 
 export function computePedraStatus(pm: PedraMaiorState): PedraStatus {
@@ -405,7 +512,9 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
   // Live draw states
   const [isDrawing, setIsDrawing] = useState(false);
   const [pendingNumber, setPendingNumber] = useState<number | null>(null);
+  const [tvSpinDuration, setTvSpinDuration] = useState<number | null>(null);
   const [autoProgress, setAutoProgress] = useState(0);
+  const [narratorSpeaking, setNarratorSpeaking] = useState(false);
 
   // Overlays & modals
   const [bingoOverlay, setBingoOverlay] = useState(false);
@@ -413,11 +522,24 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
   const resumeAutoAfterReviewRef = useRef(false);
   const resumeAutoAfterBingoRef = useRef(false);
   const [reviewOverlay, setReviewOverlay] = useState(false);
+  const [reviewViewMode, setReviewViewMode] = useState<'grid' | 'order'>('grid');
   const [pedraOverlay, setPedraOverlay] = useState(false);
   const [cardsModalOpen, setCardsModalOpen] = useState(false);
   const [cardsModalTab, setCardsModalTab] = useState<CardsModalTab>('scan');
   const [verifyCardId, setVerifyCardId] = useState<string>('1');
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
+  const [intermissionModalOpen, setIntermissionModalOpen] = useState(false);
+  const [eventManagementOpen, setEventManagementOpen] = useState(false);
+  const [winnersWallOpen, setWinnersWallOpen] = useState(false);
+  const [tvWinnersWallList, setTvWinnersWallList] = useState<WinnerRecord[]>([]);
+  const [eventData, setEventData] = useState<EventManagementData>(() => {
+    try {
+      const raw = localStorage.getItem(EVENT_DATA_STORAGE_KEY);
+      if (raw) return normalizeEventManagementData(JSON.parse(raw));
+    } catch {}
+    return DEFAULT_EVENT_MANAGEMENT_DATA;
+  });
+  const [miniGame, setMiniGame] = useState<MiniGameState>(DEFAULT_MINI_GAME_STATE);
   const [roundSetupManualOpen, setRoundSetupManualOpen] = useState(false);
   const [tvRoundSetupOpen, setTvRoundSetupOpen] = useState<boolean>(
     () => !state.round_configured && state.drawn.length === 0
@@ -436,6 +558,8 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
   const [resetArmed, setResetArmed] = useState(false);
   const [undoArmed, setUndoArmed] = useState(false);
   const [wsConnected, setWsConnected] = useState(false);
+  const [tvClientCount, setTvClientCount] = useState(0);
+  const [remoteClientCount, setRemoteClientCount] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -462,15 +586,28 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
   pedraCurrentIdxRef.current = pedraCurrentIndex;
 
   const drawSpeechSeqRef = useRef(0);
+  const hasLocalMutationRef = useRef(false);
+  const lastNonProgressSyncRef = useRef('');
+  const lastProgressSentAtRef = useRef(0);
+  const preMuteVolumeRef = useRef(0.85);
+  const remoteDispatchRef = useRef<((cmd: RemoteCommandPayload) => void) | null>(null);
 
   const wsRef = useRef<WebSocket | null>(null);
   const bcRef = useRef<BroadcastChannel | null>(null);
   const drawFallbackTimerRef = useRef<number | null>(null);
+  const drawStaggerTimerRef = useRef<number | null>(null);
   const pedraFallbackTimerRef = useRef<number | null>(null);
   const resetTimerRef = useRef<number | null>(null);
   const undoTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const eventSaveTimerRef = useRef<number | null>(null);
+  const hasEventDataMutationRef = useRef(false);
+  const eventDataRef = useRef(eventData);
+  eventDataRef.current = eventData;
+  const miniGameSpinTimerRef = useRef<number | null>(null);
+  const miniGameRef = useRef(miniGame);
+  miniGameRef.current = miniGame;
 
   const showToast = useCallback((msg: string, durationMs = 3000) => {
     setToastMessage(msg);
@@ -483,6 +620,21 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     }, durationMs);
   }, []);
 
+  // Clean up all timers on unmount
+  useEffect(() => {
+    return () => {
+      if (drawFallbackTimerRef.current !== null) window.clearTimeout(drawFallbackTimerRef.current);
+      if (drawStaggerTimerRef.current !== null) window.clearTimeout(drawStaggerTimerRef.current);
+      if (pedraFallbackTimerRef.current !== null) window.clearTimeout(pedraFallbackTimerRef.current);
+      if (resetTimerRef.current !== null) window.clearTimeout(resetTimerRef.current);
+      if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+      if (toastTimerRef.current !== null) window.clearTimeout(toastTimerRef.current);
+      if (saveTimerRef.current !== null) window.clearTimeout(saveTimerRef.current);
+      if (eventSaveTimerRef.current !== null) window.clearTimeout(eventSaveTimerRef.current);
+      if (miniGameSpinTimerRef.current !== null) window.clearTimeout(miniGameSpinTimerRef.current);
+    };
+  }, []);
+
   // Sync audioEngine parameters whenever state changes (operator side only)
   useEffect(() => {
     if (isTV) return;
@@ -490,7 +642,45 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     audioEngine.setNarratorEnabled(state.narrator_enabled);
     audioEngine.setVolume(state.volume);
     audioEngine.setVoice(state.voice_id);
-  }, [isTV, state.sfx_enabled, state.narrator_enabled, state.volume, state.voice_id]);
+    audioEngine.setHdmiKeepAlive(state.hdmi_keep_alive);
+    audioEngine.setBgmEnabled(state.bgm_enabled);
+    audioEngine.setBgmVolume(state.bgm_volume);
+  }, [
+    isTV,
+    state.sfx_enabled,
+    state.narrator_enabled,
+    state.volume,
+    state.voice_id,
+    state.hdmi_keep_alive,
+    state.bgm_enabled,
+    state.bgm_volume,
+  ]);
+
+  // Apply selected event theme CSS variables across Studio and TV
+  useEffect(() => {
+    const theme = getEventTheme(state.ai.event_theme);
+    const root = document.documentElement;
+    root.style.setProperty('--event-accent', theme.accentHex);
+    root.style.setProperty('--event-header', theme.headerHex);
+    root.dataset.eventTheme = theme.id;
+  }, [state.ai.event_theme]);
+
+  // Listen to native macOS CoreAudio output device updates to keep diagnostics current
+  useEffect(() => {
+    if (isTV) return;
+    const onDevices = (ev: Event) => {
+      const detail = (ev as CustomEvent<Array<{ name?: string; isDefault?: boolean }>>).detail;
+      if (Array.isArray(detail)) {
+        const def = detail.find((d) => d?.isDefault);
+        if (def?.name) {
+          audioEngine.setOutputDeviceName(def.name);
+        }
+      }
+    };
+    window.addEventListener('bingo-audio-devices', onDevices);
+    audioEngine.requestNativeAudioDevices();
+    return () => window.removeEventListener('bingo-audio-devices', onDevices);
+  }, [isTV]);
 
   // Persist state atomically to server + localStorage
   const persistState = useCallback(
@@ -525,6 +715,70 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     [isTV]
   );
 
+  const persistEventData = useCallback(
+    (nextData: EventManagementData, immediate = false) => {
+      if (isTV) return;
+      try {
+        localStorage.setItem(EVENT_DATA_STORAGE_KEY, JSON.stringify(nextData));
+      } catch {}
+
+      const sendPut = () => {
+        fetch('/api/event-data', {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(nextData),
+        }).catch(() => {});
+      };
+
+      if (eventSaveTimerRef.current !== null) {
+        window.clearTimeout(eventSaveTimerRef.current);
+        eventSaveTimerRef.current = null;
+      }
+
+      if (immediate) {
+        sendPut();
+      } else {
+        eventSaveTimerRef.current = window.setTimeout(() => {
+          eventSaveTimerRef.current = null;
+          sendPut();
+        }, 180);
+      }
+    },
+    [isTV]
+  );
+
+  const updateEventData = useCallback(
+    (updater: (prev: EventManagementData) => EventManagementData, immediate = false) => {
+      hasEventDataMutationRef.current = true;
+      setEventData((prev) => {
+        const next = updater(prev);
+        eventDataRef.current = next;
+        persistEventData(next, immediate);
+        return next;
+      });
+    },
+    [persistEventData]
+  );
+
+  const appendAudit = useCallback(
+    (type: AuditEventType, summary: string, details?: string) => {
+      if (isTV) return;
+      const entry: AuditLogEntry = {
+        id: `aud-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        at: Date.now(),
+        type,
+        roundNumber: stateRef.current.round_number,
+        summary: summary.slice(0, 140),
+        ...(details ? { details: details.slice(0, 220) } : {}),
+      };
+      updateEventData((prev) => ({
+        ...prev,
+        auditLog: [entry, ...prev.auditLog].slice(0, MAX_AUDIT_ENTRIES),
+      }));
+    },
+    [isTV, updateEventData]
+  );
+
   // Build TVSyncState snapshot
   const buildSyncSnapshot = useCallback((): TVSyncState => {
     return {
@@ -534,14 +788,33 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       bingoOverlay,
       bingoPrizeConfirmed: bingoOverlay && bingoPrizeConfirmed,
       reviewOverlay,
+      reviewViewMode,
       pedraOverlay,
       pedraDrawing: pedraDrawingRef.current,
       pedraPendingNumber: pedraPendingRef.current,
       pedraCurrentIndex: pedraCurrentIdxRef.current,
       roundSetupOpen: roundSetupOpenRef.current,
       autoProgress,
+      miniGame: miniGameRef.current,
+      winnersWall: {
+        active: winnersWallOpen,
+        winners: eventDataRef.current.winners,
+      },
     };
-  }, [bingoOverlay, bingoPrizeConfirmed, reviewOverlay, pedraOverlay, autoProgress]);
+  }, [
+    bingoOverlay,
+    bingoPrizeConfirmed,
+    reviewOverlay,
+    reviewViewMode,
+    pedraOverlay,
+    autoProgress,
+    miniGame,
+    winnersWallOpen,
+    eventData.winners,
+  ]);
+
+  const buildSyncSnapshotRef = useRef(buildSyncSnapshot);
+  buildSyncSnapshotRef.current = buildSyncSnapshot;
 
   const sendMessage = useCallback((msg: WSMessage) => {
     const raw = JSON.stringify(msg);
@@ -563,8 +836,17 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
   const broadcastSync = useCallback(() => {
     if (isTV) return;
-    sendMessage({ type: 'sync', payload: buildSyncSnapshot() });
-  }, [isTV, sendMessage, buildSyncSnapshot]);
+    const snapshot = buildSyncSnapshotRef.current();
+    const coreKey = JSON.stringify({ ...snapshot, autoProgress: 0 });
+    const now = performance.now();
+    // Throttle high-frequency autoProgress ticks to <= 4Hz so TV & WS stay lightweight
+    if (coreKey === lastNonProgressSyncRef.current && now - lastProgressSentAtRef.current < 250) {
+      return;
+    }
+    lastNonProgressSyncRef.current = coreKey;
+    lastProgressSentAtRef.current = now;
+    sendMessage({ type: 'sync', payload: snapshot });
+  }, [isTV, sendMessage]);
 
   // Initial state hydration from /api/state (with localStorage fallback)
   useEffect(() => {
@@ -574,7 +856,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         const res = await fetch('/api/state', { cache: 'no-store' });
         if (!res.ok) throw new Error('API unavailable');
         const json = await res.json();
-        if (cancelled) return;
+        if (cancelled || hasLocalMutationRef.current) return;
         const normalized = normalizeLoadedState(json);
         const hadPending = Boolean(json && typeof json === 'object' && json.pending !== null && json.pending !== undefined);
         setState(normalized);
@@ -588,7 +870,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
           }
         }
       } catch {
-        if (cancelled) return;
+        if (cancelled || hasLocalMutationRef.current) return;
         const local = loadFromLocalStorage();
         if (local) {
           setState(local);
@@ -606,6 +888,44 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     };
   }, [isTV, persistState, showToast]);
 
+  // Hydrate event management data (winners, combos, expenses, audit log) on operator
+  useEffect(() => {
+    if (isTV) return;
+    let cancelled = false;
+    fetch('/api/event-data', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((json) => {
+        if (!cancelled && json && !hasEventDataMutationRef.current) {
+          const norm = normalizeEventManagementData(json);
+          setEventData(norm);
+          try {
+            localStorage.setItem(EVENT_DATA_STORAGE_KEY, JSON.stringify(norm));
+          } catch {}
+        }
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [isTV]);
+
+  // Periodically expire timed-out combo reservations on operator
+  useEffect(() => {
+    if (isTV) return;
+    const id = window.setInterval(() => {
+      const hasReserved = eventDataRef.current.combos.some(
+        (c) => c.status === 'reservado' && typeof c.reservedUntil === 'number'
+      );
+      if (!hasReserved) return;
+      const { combos: nextCombos, expiredCount } = expireStaleReservations(eventDataRef.current.combos);
+      if (expiredCount > 0) {
+        updateEventData((prev) => ({ ...prev, combos: nextCombos }), true);
+        showToast(`${expiredCount} reserva(s) de combo expiraram e voltaram para disponível.`, 3200);
+      }
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, [isTV, updateEventData, showToast]);
+
   // Handle incoming sync messages (both WS and BroadcastChannel)
   const handleIncomingMessage = useCallback(
     (msg: WSMessage) => {
@@ -613,7 +933,13 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
       if (!isTV) {
         if (msg.type === 'request_sync') {
-          sendMessage({ type: 'sync', payload: buildSyncSnapshot() });
+          sendMessage({ type: 'sync', payload: buildSyncSnapshotRef.current() });
+        } else if (msg.type === 'tv_clients' && msg.payload) {
+          setTvClientCount(Math.max(0, Number(msg.payload.count) || 0));
+        } else if (msg.type === 'remote_clients' && msg.payload) {
+          setRemoteClientCount(Math.max(0, Number(msg.payload.count) || 0));
+        } else if (msg.type === 'remote_command' && msg.payload) {
+          remoteDispatchRef.current?.(msg.payload);
         }
         return;
       }
@@ -621,41 +947,32 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       // TV mode handlers
       if (msg.type === 'sync' && msg.payload) {
         const p = msg.payload;
-        const incomingState = p.state;
-        const totalPrizes =
-          typeof incomingState?.total_prizes === 'number' && Number.isFinite(incomingState.total_prizes)
-            ? Math.max(1, Math.min(20, Math.round(incomingState.total_prizes)))
-            : 1;
-        const currentPrizeIndex =
-          typeof incomingState?.current_prize_index === 'number' &&
-          Number.isFinite(incomingState.current_prize_index)
-            ? Math.max(1, Math.min(totalPrizes, Math.round(incomingState.current_prize_index)))
-            : 1;
-        const roundNumber =
-          typeof incomingState?.round_number === 'number' &&
-          Number.isInteger(incomingState.round_number) &&
-          incomingState.round_number >= 1
-            ? incomingState.round_number
-            : 1;
-        const drawnCount = Array.isArray(incomingState?.drawn) ? incomingState.drawn.length : 0;
-        const roundConfigured =
-          typeof incomingState?.round_configured === 'boolean'
-            ? incomingState.round_configured
-            : drawnCount > 0;
+        const incomingState = normalizeLoadedState(p.state);
+        // Preserve TV's active globe spin reveal until TV's own 3D globe finishes rolling out
+        const keepTvSpinReveal = isDrawingRef.current && !p.isDrawing;
 
-        setState({
-          ...incomingState,
-          round_number: roundNumber,
-          round_configured: roundConfigured,
-          total_prizes: totalPrizes,
-          current_prize_index: currentPrizeIndex,
-          ai: normalizeAISettings(incomingState?.ai),
-        });
-        setIsDrawing(p.isDrawing);
-        setPendingNumber(p.pendingNumber);
+        setState((prev) =>
+          keepTvSpinReveal
+            ? {
+                ...incomingState,
+                drawn: prev.drawn,
+                remaining: prev.remaining,
+                current: prev.current,
+              }
+            : incomingState
+        );
+
+        if (!keepTvSpinReveal) {
+          setIsDrawing(p.isDrawing);
+          setPendingNumber(p.pendingNumber);
+          if (!p.isDrawing) setTvSpinDuration(null);
+        }
         setBingoOverlay(p.bingoOverlay);
         setBingoPrizeConfirmed(p.bingoPrizeConfirmed === true);
         setReviewOverlay(p.reviewOverlay);
+        if (p.reviewViewMode === 'grid' || p.reviewViewMode === 'order') {
+          setReviewViewMode(p.reviewViewMode);
+        }
         setPedraOverlay(p.pedraOverlay);
         setPedraDrawing(p.pedraDrawing);
         setPedraPendingNumber(p.pedraPendingNumber);
@@ -663,13 +980,51 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         setTvRoundSetupOpen(
           typeof p.roundSetupOpen === 'boolean'
             ? p.roundSetupOpen
-            : !roundConfigured && drawnCount === 0
+            : !incomingState.round_configured && incomingState.drawn.length === 0
         );
         setAutoProgress(p.autoProgress);
+        if (p.miniGame) {
+          setMiniGame(p.miniGame);
+        }
+        if (p.winnersWall) {
+          setWinnersWallOpen(Boolean(p.winnersWall.active));
+          setTvWinnersWallList(Array.isArray(p.winnersWall.winners) ? p.winnersWall.winners : []);
+        }
       } else if (msg.type === 'draw_trigger' && msg.payload) {
+        const dur = typeof msg.payload.spinDuration === 'number' ? msg.payload.spinDuration : 3.4;
+        const target = msg.payload.targetNumber;
+        setTvSpinDuration(dur);
+        isDrawingRef.current = true;
+        pendingNumberRef.current = target;
         setIsDrawing(true);
-        setPendingNumber(msg.payload.targetNumber);
+        setPendingNumber(target);
         setAutoProgress(0);
+        if (drawFallbackTimerRef.current !== null) {
+          window.clearTimeout(drawFallbackTimerRef.current);
+        }
+        drawFallbackTimerRef.current = window.setTimeout(() => {
+          drawFallbackTimerRef.current = null;
+          if (isDrawingRef.current && pendingNumberRef.current === target) {
+            isDrawingRef.current = false;
+            pendingNumberRef.current = null;
+            setIsDrawing(false);
+            setPendingNumber(null);
+            setTvSpinDuration(null);
+            setState((prev) => {
+              const alreadyDrawn = prev.drawn.includes(target);
+              const nextDrawn = alreadyDrawn ? prev.drawn : [...prev.drawn, target];
+              const nextRemaining = prev.remaining.filter((n) => n !== target);
+              return {
+                ...prev,
+                drawn: nextDrawn,
+                remaining: nextRemaining,
+                current: target,
+                pending: null,
+                finished: nextRemaining.length === 0,
+              };
+            });
+          }
+        }, Math.round((dur + 3.5) * 1000));
       } else if (msg.type === 'pedra_draw_trigger' && msg.payload) {
         setPedraOverlay(true);
         setPedraDrawing(true);
@@ -677,19 +1032,18 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         setPedraCurrentIndex(msg.payload.participantIndex);
       }
     },
-    [isTV, sendMessage, buildSyncSnapshot]
+    [isTV, sendMessage]
   );
 
   const handleIncomingRef = useRef(handleIncomingMessage);
   handleIncomingRef.current = handleIncomingMessage;
 
-  // WebSocket + BroadcastChannel lifecycle
+  // WebSocket + BroadcastChannel lifecycle (stable on [isTV] — never tears down during auto mode!)
   useEffect(() => {
     let closed = false;
     let reconnectDelay = 800;
     let reconnectTimer: number | null = null;
 
-    // BroadcastChannel fallback for pure Vite dev mode or same-browser second tab
     if (typeof BroadcastChannel !== 'undefined') {
       const bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
       bcRef.current = bc;
@@ -719,15 +1073,11 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         if (isTV) {
           try {
             ws.send(JSON.stringify({ type: 'request_sync' } satisfies WSMessage));
-          } catch {
-            // ignore
-          }
+          } catch {}
         } else {
           try {
-            ws.send(JSON.stringify({ type: 'sync', payload: buildSyncSnapshot() } satisfies WSMessage));
-          } catch {
-            // ignore
-          }
+            ws.send(JSON.stringify({ type: 'sync', payload: buildSyncSnapshotRef.current() } satisfies WSMessage));
+          } catch {}
         }
       };
 
@@ -752,9 +1102,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       ws.onerror = () => {
         try {
           ws.close();
-        } catch {
-          // ignore
-        }
+        } catch {}
       };
     };
 
@@ -766,9 +1114,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       if (wsRef.current) {
         try {
           wsRef.current.close();
-        } catch {
-          // ignore
-        }
+        } catch {}
         wsRef.current = null;
       }
       if (bcRef.current) {
@@ -776,7 +1122,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         bcRef.current = null;
       }
     };
-  }, [isTV, buildSyncSnapshot]);
+  }, [isTV]);
 
   // Broadcast state updates to TV whenever key state changes
   useEffect(() => {
@@ -789,26 +1135,46 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     isDrawing,
     pendingNumber,
     bingoOverlay,
+    bingoPrizeConfirmed,
     reviewOverlay,
+    reviewViewMode,
     pedraOverlay,
     pedraDrawing,
     pedraPendingNumber,
     pedraCurrentIndex,
     roundSetupOpen,
     autoProgress,
+    miniGame,
+    winnersWallOpen,
+    eventData.winners,
     broadcastSync,
   ]);
 
-  // Fullscreen listener
+  // Fullscreen listener (browser Fullscreen API + native macOS WKWebView fullscreen bridge)
   useEffect(() => {
     const onFsChange = () => {
       setIsFullscreen(Boolean(document.fullscreenElement));
     };
+    const onNativeFs = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ isFullscreen?: boolean }>).detail;
+      if (typeof detail?.isFullscreen === 'boolean') {
+        setIsFullscreen(detail.isFullscreen);
+      }
+    };
     document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
+    window.addEventListener('bingo-native-fullscreen', onNativeFs);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      window.removeEventListener('bingo-native-fullscreen', onNativeFs);
+    };
   }, []);
 
   const toggleFullscreen = useCallback(() => {
+    const native = window.webkit?.messageHandlers?.bingoNative;
+    if (native) {
+      native.postMessage({ action: 'toggleExpand' });
+      return;
+    }
     if (!document.fullscreenElement) {
       document.documentElement.requestFullscreen?.().catch(() => {});
     } else {
@@ -819,6 +1185,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
   // Generic state updater helper
   const updateState = useCallback(
     (updater: (prev: BingoPersistedState) => BingoPersistedState, immediate = false) => {
+      hasLocalMutationRef.current = true;
       setState((prev) => {
         const next = updater(prev);
         stateRef.current = next;
@@ -840,7 +1207,31 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
   // ===== TWO-PHASE MAIN DRAW =====
   const completeDraw = useCallback(
     (revealedNumber: number) => {
-      if (isTV) return;
+      if (isTV) {
+        if (!isDrawingRef.current) return;
+        const expected = pendingNumberRef.current;
+        const finalNumber = expected ?? revealedNumber;
+        isDrawingRef.current = false;
+        pendingNumberRef.current = null;
+        setIsDrawing(false);
+        setPendingNumber(null);
+        setTvSpinDuration(null);
+        setState((prev) => {
+          const alreadyDrawn = prev.drawn.includes(finalNumber);
+          const nextDrawn = alreadyDrawn ? prev.drawn : [...prev.drawn, finalNumber];
+          const nextRemaining = prev.remaining.filter((n) => n !== finalNumber);
+          return {
+            ...prev,
+            drawn: nextDrawn,
+            remaining: nextRemaining,
+            current: finalNumber,
+            pending: null,
+            finished: nextRemaining.length === 0,
+          };
+        });
+        return;
+      }
+
       if (!isDrawingRef.current) return;
       const expected = pendingNumberRef.current;
       const finalNumber = expected ?? revealedNumber;
@@ -856,42 +1247,58 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       setPendingNumber(null);
       setAutoProgress(0);
 
-      let isNowFinished = false;
+      // Compute finished synchronously BEFORE updateState so React 18 batching cannot hide it
+      const curSnapshot = stateRef.current;
+      const nextRemainingLen = curSnapshot.remaining.filter((n) => n !== finalNumber).length;
+      const isNowFinished = nextRemainingLen === 0;
+      const nextDrawnCount = curSnapshot.drawn.includes(finalNumber)
+        ? curSnapshot.drawn.length
+        : curSnapshot.drawn.length + 1;
 
       updateState((prev) => {
         const alreadyDrawn = prev.drawn.includes(finalNumber);
         const nextDrawn = alreadyDrawn ? prev.drawn : [...prev.drawn, finalNumber];
         const nextRemaining = prev.remaining.filter((n) => n !== finalNumber);
-        isNowFinished = nextRemaining.length === 0;
+        const finishedNow = nextRemaining.length === 0;
         return {
           ...prev,
           remaining: nextRemaining,
           drawn: nextDrawn,
           current: finalNumber,
           pending: null,
-          finished: isNowFinished,
-          auto_running: isNowFinished ? false : prev.auto_running,
+          finished: finishedNow,
+          auto_running: finishedNow ? false : prev.auto_running,
           auto_elapsed: 0,
         };
       }, true);
+
+      const ballLabel = `${numberToLetter(finalNumber)}-${String(finalNumber).padStart(2, '0')}`;
+      appendAudit('draw', `Bola sorteada: ${ballLabel}`, `${nextDrawnCount}ª bola da rodada`);
 
       audioEngine.setCageSpinIntensity(0);
       audioEngine.playRevealChime(numberToLetter(finalNumber));
 
       const speechSeq = ++drawSpeechSeqRef.current;
-
-      audioEngine
-        .speakBall(finalNumber)
-        .then(async () => {
-          if (drawSpeechSeqRef.current !== speechSeq) return;
-          if (!stateRef.current.narrator_enabled || isDrawingRef.current) return;
-          if (isNowFinished) {
-            await audioEngine.speakAnnouncement('game_over').catch(() => {});
-          }
-        })
-        .catch(() => {});
+      if (drawStaggerTimerRef.current !== null) {
+        window.clearTimeout(drawStaggerTimerRef.current);
+      }
+      // Stagger speech ~160ms after chime so the opening consonant is never masked
+      drawStaggerTimerRef.current = window.setTimeout(() => {
+        drawStaggerTimerRef.current = null;
+        if (drawSpeechSeqRef.current !== speechSeq || isDrawingRef.current) return;
+        audioEngine
+          .speakBall(finalNumber)
+          .then(async () => {
+            if (drawSpeechSeqRef.current !== speechSeq) return;
+            if (!stateRef.current.narrator_enabled || isDrawingRef.current) return;
+            if (isNowFinished) {
+              await audioEngine.speakAnnouncement('game_over').catch(() => {});
+            }
+          })
+          .catch(() => {});
+      }, 160);
     },
-    [isTV, updateState]
+    [isTV, updateState, showToast, appendAudit]
   );
 
   const startDraw = useCallback(() => {
@@ -901,6 +1308,11 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     if (isDrawingRef.current || cur.finished || cur.remaining.length === 0) return;
 
     drawSpeechSeqRef.current += 1;
+    if (drawStaggerTimerRef.current !== null) {
+      window.clearTimeout(drawStaggerTimerRef.current);
+      drawStaggerTimerRef.current = null;
+    }
+    audioEngine.stopSpeech();
     audioEngine.unlock();
     audioEngine.playClick();
 
@@ -948,6 +1360,41 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     }, fallbackMs);
   }, [isTV, updateState, sendMessage, completeDraw]);
 
+  const repeatCurrentBall = useCallback(() => {
+    if (isTV || isDrawingRef.current) return;
+    const curBall = stateRef.current.current;
+    if (curBall === null) return;
+    audioEngine.unlock();
+    audioEngine.playClick();
+    if (!stateRef.current.narrator_enabled) {
+      showToast('Narrador desativado. Ative o Narrador para repetir a pedra.', 2800);
+      return;
+    }
+    if (stateRef.current.volume <= 0.001) {
+      showToast('Volume em 0%. Aumente o volume para ouvir a repetição.', 2800);
+      return;
+    }
+    const speechSeq = ++drawSpeechSeqRef.current;
+    audioEngine.speakBall(curBall).catch(() => {});
+    if (drawSpeechSeqRef.current === speechSeq) {
+      showToast(`Repetindo: ${numberToLetter(curBall)}-${String(curBall).padStart(2, '0')}`, 2000);
+    }
+  }, [isTV, showToast]);
+
+  const toggleMute = useCallback(() => {
+    if (isTV) return;
+    const curVol = stateRef.current.volume;
+    if (curVol > 0.001) {
+      preMuteVolumeRef.current = curVol;
+      updateState((prev) => ({ ...prev, volume: 0 }), true);
+      showToast('Áudio silenciado (M)', 1800);
+    } else {
+      const restored = preMuteVolumeRef.current > 0.05 ? preMuteVolumeRef.current : 0.85;
+      updateState((prev) => ({ ...prev, volume: restored }), true);
+      showToast(`Áudio restaurado (${Math.round(restored * 100)}%)`, 1800);
+    }
+  }, [isTV, updateState, showToast]);
+
   // ===== UNDO LAST DRAW =====
   const executeUndoLastDraw = useCallback(() => {
     if (isTV || isDrawingRef.current) return;
@@ -985,7 +1432,8 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     );
     setAutoProgress(0);
     showToast(`Bola ${numberToLetter(removed)}-${String(removed).padStart(2, '0')} devolvida ao globo`, 2800);
-  }, [isTV, updateState, showToast]);
+    appendAudit('undo', `Desfeito sorteio da bola ${numberToLetter(removed)}-${String(removed).padStart(2, '0')}`);
+  }, [isTV, updateState, showToast, appendAudit]);
 
   const requestUndoLastDraw = useCallback(() => {
     if (isTV || isDrawingRef.current || stateRef.current.drawn.length === 0) return;
@@ -1008,34 +1456,137 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
   // ===== ROUND SETUP & MULTI-PRIZE PROGRESSION =====
   const configureAndStartRound = useCallback(
-    (patternId: BingoPatternId, totalPrizes: number, customPattern?: boolean[][]) => {
+    (
+      activePatterns: BingoPatternId[],
+      totalPrizes: number,
+      customPattern?: boolean[][],
+      prizes?: RoundPrizeItem[],
+      customOptions?: RoundSetupCustomOptions
+    ) => {
       if (isTV) return;
       const clampedPrizes = Math.max(1, Math.min(20, Math.round(Number.isFinite(totalPrizes) ? totalPrizes : 1)));
+      const normalizedPatterns = normalizeActivePatterns(activePatterns);
       audioEngine.unlock();
       audioEngine.playClick();
 
-      const currentRound = stateRef.current.round_number;
+      const cur = stateRef.current;
+      const currentRound = cur.round_number;
+      const targetRound =
+        typeof customOptions?.roundNumber === 'number' && Number.isFinite(customOptions.roundNumber)
+          ? Math.max(1, Math.min(99, Math.round(customOptions.roundNumber)))
+          : currentRound;
+      const alreadyInProgress = cur.round_configured && cur.drawn.length > 0;
+      const todayKey = getLocalDateKey();
 
       updateState(
-        (prev) => ({
-          ...prev,
-          pattern_id: patternId,
-          custom_pattern: customPattern ? normalizeCustomPattern(customPattern) : prev.custom_pattern,
-          total_prizes: clampedPrizes,
-          current_prize_index: 1,
-          round_configured: true,
-        }),
+        (prev) => {
+          const nextPrizeIndex = alreadyInProgress
+            ? Math.min(clampedPrizes, prev.current_prize_index)
+            : 1;
+          const nextPrizes = normalizePrizes(prizes ?? prev.prizes, clampedPrizes);
+          const prizeInfo = getCurrentPrizeInfo({
+            prizes: nextPrizes,
+            total_prizes: clampedPrizes,
+            current_prize_index: nextPrizeIndex,
+          });
+          const nextTitle =
+            customOptions?.eventTitle !== undefined
+              ? customOptions.eventTitle.trim().slice(0, 42) || 'BINGO'
+              : prev.event_title;
+          const nextLogo =
+            customOptions?.eventLogo !== undefined
+              ? normalizeEventLogo(customOptions.eventLogo)
+              : prev.event_logo;
+          const nextMode =
+            customOptions?.gameMode !== undefined
+              ? normalizeGameMode(customOptions.gameMode)
+              : prev.game_mode;
+          const nextInterval =
+            customOptions?.naLoucaInterval !== undefined
+              ? normalizeNaLoucaInterval(customOptions.naLoucaInterval)
+              : prev.na_louca_interval;
+          const nextNaLoucaTarget =
+            customOptions?.naLoucaTarget !== undefined
+              ? normalizeNaLoucaTarget(customOptions.naLoucaTarget)
+              : prev.na_louca_target;
+          const nextRoundLabel =
+            customOptions?.roundLabel !== undefined
+              ? normalizeRoundLabel(customOptions.roundLabel)
+              : prev.round_label;
+          const nextIsExtra =
+            customOptions?.isExtraRound !== undefined
+              ? customOptions.isExtraRound
+              : prev.is_extra_round;
+          const nextOpeningMsg =
+            customOptions?.openingMessage !== undefined
+              ? normalizeOpeningMessage(customOptions.openingMessage)
+              : prev.opening_message;
+
+          return {
+            ...prev,
+            round_number: targetRound,
+            event_session_date: todayKey,
+            event_title: nextTitle,
+            event_logo: nextLogo,
+            active_patterns: normalizedPatterns,
+            pattern_id: normalizedPatterns[0],
+            custom_pattern: customPattern ? normalizeCustomPattern(customPattern) : prev.custom_pattern,
+            total_prizes: clampedPrizes,
+            current_prize_index: nextPrizeIndex,
+            prizes: nextPrizes,
+            game_mode: nextMode,
+            na_louca_interval: nextInterval,
+            na_louca_target: nextNaLoucaTarget,
+            round_label: nextRoundLabel,
+            is_extra_round: nextIsExtra,
+            opening_message: nextOpeningMsg,
+            ai: {
+              ...prev.ai,
+              event_theme: customOptions?.eventTheme ?? prev.ai.event_theme,
+              event_subtitle:
+                customOptions?.eventSubtitle !== undefined
+                  ? customOptions.eventSubtitle.trim().slice(0, 80)
+                  : prev.ai.event_subtitle,
+              event_honoree:
+                customOptions?.eventHonoree !== undefined
+                  ? customOptions.eventHonoree.trim().slice(0, 60)
+                  : prev.ai.event_honoree,
+              current_prize: prizeInfo.title || prizeInfo.label,
+            },
+            round_configured: true,
+          };
+        },
         true
       );
       setRoundSetupManualOpen(false);
+      const effectiveMode = normalizeGameMode(customOptions?.gameMode ?? stateRef.current.game_mode);
+      const effectiveTarget = normalizeNaLoucaTarget(
+        customOptions?.naLoucaTarget ?? stateRef.current.na_louca_target
+      );
+      const patternSummary = formatActivePatternsSummary(normalizedPatterns);
+      const modeDesc =
+        effectiveMode === 'pe_frio'
+          ? '❄️ Pé Frio (0 acertos)'
+          : effectiveMode === 'na_louca'
+            ? `🎲 ${formatNaLoucaLabel(effectiveTarget)} (qualquer posição)`
+            : patternSummary;
       showToast(
-        clampedPrizes === 1
-          ? `Rodada ${currentRound} iniciada! Prêmio Único.`
-          : `Rodada ${currentRound} iniciada! Valendo Prêmio 1 de ${clampedPrizes}.`,
-        3200
+        alreadyInProgress
+          ? `${targetRound}ª Rodada atualizada: ${modeDesc}.`
+          : clampedPrizes === 1
+            ? `${targetRound}ª Rodada iniciada! ${modeDesc} • Prêmio Único.`
+            : `${targetRound}ª Rodada iniciada! ${modeDesc} • ${clampedPrizes} prêmios.`,
+        3400
+      );
+      appendAudit(
+        'round_start',
+        alreadyInProgress
+          ? `${targetRound}ª Rodada atualizada`
+          : `${targetRound}ª Rodada iniciada`,
+        `${modeDesc} • ${clampedPrizes} prêmio(s)`
       );
     },
-    [isTV, updateState, showToast]
+    [isTV, updateState, showToast, appendAudit]
   );
 
   const startNextRoundSetup = useCallback(() => {
@@ -1058,6 +1609,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     setAutoProgress(0);
 
     setBingoOverlay(false);
+    setBingoPrizeConfirmed(false);
     setPedraOverlay(false);
     setReviewOverlay(false);
     setCardsModalOpen(false);
@@ -1065,6 +1617,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     setRoundSetupManualOpen(false);
 
     const nextRound = stateRef.current.round_number + 1;
+    const todayKey = getLocalDateKey();
 
     updateState(
       (prev) => ({
@@ -1077,13 +1630,16 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         auto_running: false,
         auto_elapsed: 0,
         round_number: prev.round_number + 1,
+        round_label: '',
+        is_extra_round: false,
+        event_session_date: todayKey,
         round_configured: false,
         current_prize_index: 1,
         pedra_maior: createDefaultPedraMaior(),
       }),
       true
     );
-    showToast(`Configure o padrão e os prêmios da Rodada ${nextRound}.`, 3200);
+    showToast(`Configure os padrões e os prêmios da ${nextRound}ª Rodada.`, 3200);
   }, [isTV, updateState, showToast]);
 
   const completeCurrentPrize = useCallback(() => {
@@ -1099,16 +1655,29 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       audioEngine.playClick();
 
       setBingoOverlay(false);
+      setBingoPrizeConfirmed(false);
       setPedraOverlay(false);
 
       updateState(
-        (prev) => ({
-          ...prev,
-          current_prize_index: Math.min(prev.total_prizes, prev.current_prize_index + 1),
-          auto_running: resumeAuto && prev.auto_mode && !prev.finished && prev.remaining.length > 0,
-          auto_elapsed: 0,
-          pedra_maior: createDefaultPedraMaior(),
-        }),
+        (prev) => {
+          const nextIdx = Math.min(prev.total_prizes, prev.current_prize_index + 1);
+          const nextInfo = getCurrentPrizeInfo({
+            prizes: prev.prizes,
+            total_prizes: prev.total_prizes,
+            current_prize_index: nextIdx,
+          });
+          return {
+            ...prev,
+            current_prize_index: nextIdx,
+            ai: {
+              ...prev.ai,
+              current_prize: nextInfo.title || nextInfo.label,
+            },
+            auto_running: resumeAuto && prev.auto_mode && !prev.finished && prev.remaining.length > 0,
+            auto_elapsed: 0,
+            pedra_maior: createDefaultPedraMaior(),
+          };
+        },
         true
       );
       showToast(
@@ -1124,6 +1693,8 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     if (isTV || isDrawingRef.current) return;
     audioEngine.unlock();
     audioEngine.playClick();
+    setUndoArmed(false);
+    setResetArmed(false);
     pauseAutoIfRunning();
     setRoundSetupManualOpen(true);
   }, [isTV, pauseAutoIfRunning]);
@@ -1151,9 +1722,13 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     setAutoProgress(0);
 
     setBingoOverlay(false);
+    setBingoPrizeConfirmed(false);
     setPedraOverlay(false);
     setReviewOverlay(false);
     setRoundSetupManualOpen(false);
+
+    const todayKey = getLocalDateKey();
+    const resetToFirstRound = stateRef.current.drawn.length === 0;
 
     updateState(
       (prev) => ({
@@ -1165,14 +1740,29 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         finished: false,
         auto_running: false,
         auto_elapsed: 0,
+        round_number: resetToFirstRound ? 1 : prev.round_number,
+        round_label: resetToFirstRound ? '' : prev.round_label,
+        is_extra_round: resetToFirstRound ? false : prev.is_extra_round,
+        event_session_date: todayKey,
         round_configured: false,
         current_prize_index: 1,
         pedra_maior: createDefaultPedraMaior(),
       }),
       true
     );
-    showToast('Rodada reiniciada! Escolha o padrão e o número de prêmios.', 3200);
-  }, [isTV, updateState, showToast]);
+    appendAudit(
+      'reset',
+      resetToFirstRound
+        ? 'Evento reiniciado para a 1ª Rodada'
+        : `${stateRef.current.round_number}ª Rodada reiniciada manualmente pelo operador`
+    );
+    showToast(
+      resetToFirstRound
+        ? 'Evento reiniciado na 1ª Rodada! Escolha o padrão e os prêmios.'
+        : `${stateRef.current.round_number}ª Rodada reiniciada! Escolha o padrão e os prêmios.`,
+      3200
+    );
+  }, [isTV, updateState, showToast, appendAudit]);
 
   // ===== SAFE DOUBLE-CLICK REINICIAR =====
   const requestResetGame = useCallback(() => {
@@ -1195,7 +1785,15 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
   // ===== AUTO MODE LOOP =====
   const anyOverlayOpen =
-    roundSetupOpen || bingoOverlay || reviewOverlay || pedraOverlay || cardsModalOpen || settingsModalOpen;
+    roundSetupOpen ||
+    bingoOverlay ||
+    reviewOverlay ||
+    pedraOverlay ||
+    cardsModalOpen ||
+    settingsModalOpen ||
+    intermissionModalOpen ||
+    eventManagementOpen ||
+    miniGame.active;
 
   useEffect(() => {
     if (isTV) return;
@@ -1214,7 +1812,9 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       lastTick = now;
 
       // Wait for narrator to finish speaking before advancing countdown
-      if (audioEngine.isSpeaking()) {
+      const speaking = audioEngine.isSpeaking();
+      setNarratorSpeaking((prev) => (prev !== speaking ? speaking : prev));
+      if (speaking) {
         return;
       }
 
@@ -1362,11 +1962,81 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     [updateState]
   );
 
-  const setPatternId = useCallback(
-    (pattern_id: BingoPatternId) => {
+  const setActivePatterns = useCallback(
+    (patterns: BingoPatternId[]) => {
+      const normalized = normalizeActivePatterns(patterns);
       audioEngine.unlock();
       audioEngine.playClick();
-      updateState((prev) => ({ ...prev, pattern_id }), true);
+      updateState(
+        (prev) => ({
+          ...prev,
+          active_patterns: normalized,
+          pattern_id: normalized[0],
+        }),
+        true
+      );
+    },
+    [updateState]
+  );
+
+  const toggleActivePattern = useCallback(
+    (patternId: BingoPatternId) => {
+      audioEngine.unlock();
+      audioEngine.playClick();
+      updateState((prev) => {
+        const current = normalizeActivePatterns(prev.active_patterns, prev.pattern_id);
+        const exists = current.includes(patternId);
+        let next: BingoPatternId[];
+        if (exists) {
+          if (current.length <= 1) {
+            return prev;
+          }
+          next = current.filter((id) => id !== patternId);
+        } else {
+          next = [...current, patternId];
+        }
+        return {
+          ...prev,
+          active_patterns: next,
+          pattern_id: next[0],
+        };
+      }, true);
+    },
+    [updateState]
+  );
+
+  const selectAllPatterns = useCallback(
+    (includeCustom = false) => {
+      audioEngine.unlock();
+      audioEngine.playClick();
+      const next: BingoPatternId[] = includeCustom
+        ? [...BUILTIN_PATTERN_IDS, 'custom']
+        : [...BUILTIN_PATTERN_IDS];
+      updateState(
+        (prev) => ({
+          ...prev,
+          active_patterns: next,
+          pattern_id: next[0],
+        }),
+        true
+      );
+    },
+    [updateState]
+  );
+
+  const setPatternId = useCallback(
+    (pattern_id: BingoPatternId) => {
+      setActivePatterns([pattern_id]);
+    },
+    [setActivePatterns]
+  );
+
+  const setHdmiKeepAlive = useCallback(
+    (enabled: boolean) => {
+      audioEngine.unlock();
+      audioEngine.playClick();
+      audioEngine.setHdmiKeepAlive(enabled);
+      updateState((prev) => ({ ...prev, hdmi_keep_alive: enabled }), true);
     },
     [updateState]
   );
@@ -1380,9 +2050,22 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         const next = prev.custom_pattern.map((r) => [...r]);
         next[row][col] = !next[row][col];
         next[2][2] = true;
+        // Prevent unchecking the last remaining non-center cell
+        let nonCenterCount = 0;
+        for (let r = 0; r < 5; r++) {
+          for (let c = 0; c < 5; c++) {
+            if ((r !== 2 || c !== 2) && next[r][c]) nonCenterCount++;
+          }
+        }
+        if (nonCenterCount === 0) {
+          return prev;
+        }
+        const curActive = normalizeActivePatterns(prev.active_patterns, prev.pattern_id);
+        const nextActive = curActive.includes('custom') ? curActive : [...curActive, 'custom' as BingoPatternId];
         return {
           ...prev,
-          pattern_id: 'custom',
+          active_patterns: nextActive,
+          pattern_id: nextActive[0],
           custom_pattern: next,
         };
       }, true);
@@ -1404,6 +2087,348 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     [updateState]
   );
 
+  const updateCardBatch = useCallback(
+    (patch: Partial<IssuedCardBatch>) => {
+      updateState((prev) => {
+        const nextBatch = normalizeCardBatch({ ...prev.card_batch, ...patch }, prev.card_seed);
+        return {
+          ...prev,
+          card_seed: nextBatch.seed,
+          card_batch: nextBatch,
+        };
+      }, true);
+    },
+    [updateState]
+  );
+
+  const porUmaBolaStats = useMemo(
+    () =>
+      computePorUmaBolaStats(
+        state.card_batch,
+        state.drawn,
+        state.active_patterns,
+        state.custom_pattern,
+        state.game_mode,
+        state.na_louca_target
+      ),
+    [state.card_batch, state.drawn, state.active_patterns, state.custom_pattern, state.game_mode, state.na_louca_target]
+  );
+
+  const rotateNaLoucaPattern = useCallback(() => {
+    if (isTV) return;
+    audioEngine.unlock();
+    const nextPat = pickNextNaLoucaPattern(stateRef.current.pattern_id);
+    const patDef = getPatternSafe(nextPat);
+    updateState(
+      (prev) => ({
+        ...prev,
+        active_patterns: [nextPat],
+        pattern_id: nextPat,
+      }),
+      true
+    );
+    audioEngine.playSoundboard('stinger');
+    showToast(`🎲 Padrão trocado para: ${patDef.name}`, 3200);
+  }, [isTV, updateState, showToast]);
+
+  const setEventSubtitle = useCallback(
+    (subtitle: string) => {
+      updateState((prev) => ({
+        ...prev,
+        ai: { ...prev.ai, event_subtitle: subtitle.slice(0, 80) },
+      }));
+    },
+    [updateState]
+  );
+
+  const setEventHonoree = useCallback(
+    (honoree: string) => {
+      updateState((prev) => ({
+        ...prev,
+        ai: { ...prev.ai, event_honoree: honoree.slice(0, 60) },
+      }));
+    },
+    [updateState]
+  );
+
+  // ===== MINI-GAMES (JOGO DO BICHO & NOMES) =====
+  const openMiniGames = useCallback(
+    (tab?: MiniGameTab) => {
+      if (isTV) return;
+      audioEngine.unlock();
+      audioEngine.playClick();
+      pauseAutoIfRunning();
+      setMiniGame((prev) => {
+        const targetTab = tab ?? prev.tab;
+        const entries =
+          prev.entries.length > 0
+            ? prev.entries
+            : targetTab === 'bicho'
+              ? createBichoEntries(25)
+              : createNamesEntries(20);
+        return {
+          ...prev,
+          active: true,
+          tab: targetTab,
+          entries,
+          drawing: false,
+          highlightIndex: null,
+        };
+      });
+    },
+    [isTV, pauseAutoIfRunning]
+  );
+
+  const closeMiniGames = useCallback(() => {
+    if (miniGameSpinTimerRef.current !== null) {
+      window.clearTimeout(miniGameSpinTimerRef.current);
+      miniGameSpinTimerRef.current = null;
+    }
+    audioEngine.playClick();
+    setMiniGame((prev) => ({
+      ...prev,
+      active: false,
+      drawing: false,
+      highlightIndex: null,
+    }));
+  }, []);
+
+  const setMiniGameTab = useCallback((tab: MiniGameTab) => {
+    audioEngine.playClick();
+    setMiniGame((prev) => {
+      if (prev.drawing || prev.tab === tab) return prev;
+      return {
+        ...prev,
+        tab,
+        entries: tab === 'bicho' ? createBichoEntries(25) : createNamesEntries(20),
+        highlightIndex: null,
+        winnerIndex: null,
+      };
+    });
+  }, []);
+
+  const setMiniGameTitle = useCallback((title: string) => {
+    setMiniGame((prev) => ({ ...prev, title: title.slice(0, 80) }));
+  }, []);
+
+  const generateMiniGameEntries = useCallback((countOrNames: number | string[]) => {
+    audioEngine.playClick();
+    setMiniGame((prev) => {
+      if (prev.drawing) return prev;
+      const entries =
+        prev.tab === 'bicho' && typeof countOrNames === 'number'
+          ? createBichoEntries(countOrNames, prev.entries)
+          : createNamesEntries(countOrNames, prev.entries);
+      return {
+        ...prev,
+        entries,
+        highlightIndex: null,
+        winnerIndex: null,
+      };
+    });
+  }, []);
+
+  const updateMiniGameBuyer = useCallback((id: string, buyer: string) => {
+    setMiniGame((prev) => ({
+      ...prev,
+      entries: prev.entries.map((e) => (e.id === id ? { ...e, buyer: buyer.slice(0, 48) } : e)),
+    }));
+  }, []);
+
+  const toggleMiniGameEliminated = useCallback((id: string) => {
+    audioEngine.playClick();
+    setMiniGame((prev) => {
+      if (prev.drawing) return prev;
+      return {
+        ...prev,
+        entries: prev.entries.map((e) => (e.id === id ? { ...e, eliminated: !e.eliminated } : e)),
+      };
+    });
+  }, []);
+
+  const clearMiniGameHistory = useCallback(() => {
+    audioEngine.playClick();
+    setMiniGame((prev) => ({ ...prev, history: [], winnerIndex: null }));
+  }, []);
+
+  const startMiniGameSpin = useCallback(() => {
+    if (isTV) return;
+    const currentMg = miniGameRef.current;
+    if (currentMg.drawing) return;
+
+    const finalIndex = pickRandomEligibleIndex(currentMg.entries);
+    if (finalIndex === null) {
+      showToast('Nenhum item elegível para sortear neste mini-game.', 2600);
+      return;
+    }
+
+    const eligibleIndices = currentMg.entries
+      .map((e, idx) => (!e.eliminated ? idx : -1))
+      .filter((idx) => idx >= 0);
+
+    audioEngine.unlock();
+    audioEngine.playSoundboard('drumroll');
+
+    if (miniGameSpinTimerRef.current !== null) {
+      window.clearTimeout(miniGameSpinTimerRef.current);
+      miniGameSpinTimerRef.current = null;
+    }
+
+    setMiniGame((prev) => ({
+      ...prev,
+      drawing: true,
+      winnerIndex: null,
+      highlightIndex: finalIndex,
+    }));
+
+    const totalSteps = 22;
+    let step = 0;
+
+    const advanceStep = () => {
+      step += 1;
+      if (step >= totalSteps) {
+        miniGameSpinTimerRef.current = null;
+        audioEngine.playBingoFanfare();
+        setMiniGame((prev) => {
+          const winner = prev.entries[finalIndex];
+          const historyItem = winner
+            ? [
+                {
+                  label: winner.label,
+                  emoji: winner.emoji,
+                  buyer: winner.buyer.trim() || 'Sem comprador',
+                  tab: prev.tab,
+                  at: Date.now(),
+                },
+                ...prev.history,
+              ].slice(0, 20)
+            : prev.history;
+          return {
+            ...prev,
+            drawing: false,
+            highlightIndex: finalIndex,
+            winnerIndex: finalIndex,
+            history: historyItem,
+          };
+        });
+        return;
+      }
+
+      const pick =
+        step === totalSteps - 1
+          ? finalIndex
+          : eligibleIndices[Math.floor(Math.random() * eligibleIndices.length)] ?? finalIndex;
+      audioEngine.playCountdownTick();
+      setMiniGame((prev) => ({ ...prev, highlightIndex: pick }));
+
+      const delayMs = 70 + Math.round(Math.pow(step / totalSteps, 2) * 230);
+      miniGameSpinTimerRef.current = window.setTimeout(advanceStep, delayMs);
+    };
+
+    miniGameSpinTimerRef.current = window.setTimeout(advanceStep, 80);
+  }, [isTV, showToast]);
+
+  const setEventLogo = useCallback(
+    (dataUrl: string) => {
+      const clean = normalizeEventLogo(dataUrl);
+      updateState((prev) => ({ ...prev, event_logo: clean }), true);
+    },
+    [updateState]
+  );
+
+  const setSponsors = useCallback(
+    (sponsors: SponsorItem[]) => {
+      const clean = normalizeSponsors(sponsors);
+      updateState((prev) => ({ ...prev, sponsors: clean }), true);
+    },
+    [updateState]
+  );
+
+  const setEventTheme = useCallback(
+    (event_theme: EventThemeId) => {
+      audioEngine.unlock();
+      audioEngine.playClick();
+      updateState(
+        (prev) => ({
+          ...prev,
+          ai: { ...prev.ai, event_theme },
+        }),
+        true
+      );
+    },
+    [updateState]
+  );
+
+  const setTickerEnabled = useCallback(
+    (ticker_enabled: boolean) => {
+      audioEngine.unlock();
+      audioEngine.playClick();
+      updateState(
+        (prev) => ({
+          ...prev,
+          ai: { ...prev.ai, ticker_enabled },
+        }),
+        true
+      );
+    },
+    [updateState]
+  );
+
+  const setBgmEnabled = useCallback(
+    (bgm_enabled: boolean) => {
+      audioEngine.unlock();
+      audioEngine.playClick();
+      updateState((prev) => ({ ...prev, bgm_enabled }), true);
+    },
+    [updateState]
+  );
+
+  const setBgmVolume = useCallback(
+    (vol: number) => {
+      const bgm_volume = Math.max(0, Math.min(1, Number.isFinite(vol) ? vol : 0.25));
+      updateState((prev) => ({ ...prev, bgm_volume }));
+    },
+    [updateState]
+  );
+
+  const playSoundboard = useCallback(
+    (effect: SoundboardEffect) => {
+      if (isTV) return;
+      audioEngine.unlock();
+      audioEngine.playSoundboard(effect);
+    },
+    [isTV]
+  );
+
+  const updateIntermission = useCallback(
+    (patch: Partial<IntermissionState>) => {
+      audioEngine.unlock();
+      audioEngine.playClick();
+      updateState(
+        (prev) => {
+          const merged = normalizeIntermission({ ...prev.intermission, ...patch });
+          const shouldPauseAuto = merged.active && prev.auto_running;
+          return {
+            ...prev,
+            intermission: merged,
+            auto_running: shouldPauseAuto ? false : prev.auto_running,
+          };
+        },
+        true
+      );
+    },
+    [updateState]
+  );
+
+  const toggleIntermission = useCallback(() => {
+    const nextActive = !stateRef.current.intermission.active;
+    updateIntermission({
+      active: nextActive,
+      endsAt: nextActive ? stateRef.current.intermission.endsAt ?? null : null,
+    });
+    showToast(nextActive ? 'Tela de intervalo exibida na TV.' : 'Intervalo encerrado na TV.', 2600);
+  }, [updateIntermission, showToast]);
+
   const setAutoRunning = useCallback(
     (running: boolean) => {
       if (isTV) return;
@@ -1422,13 +2447,15 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       );
       setAutoProgress(0);
     },
-    [isTV, updateState]
+    [isTV, updateState, showToast]
   );
 
   // ===== OVERLAY CONTROLS =====
   const openReview = useCallback(() => {
     if (reviewOverlay) return;
     resumeAutoAfterReviewRef.current = stateRef.current.auto_running;
+    setUndoArmed(false);
+    setResetArmed(false);
     audioEngine.unlock();
     audioEngine.playClick();
     pauseAutoIfRunning();
@@ -1438,12 +2465,27 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
   const closeReview = useCallback(() => {
     audioEngine.playClick();
     setReviewOverlay(false);
-  }, []);
+    const resumeAuto = resumeAutoAfterReviewRef.current;
+    resumeAutoAfterReviewRef.current = false;
+    if (resumeAuto) {
+      updateState(
+        (prev) => ({
+          ...prev,
+          auto_running: prev.auto_mode && !prev.finished && prev.remaining.length > 0,
+          auto_elapsed: 0,
+        }),
+        true
+      );
+    }
+  }, [updateState]);
 
   const triggerBingo = useCallback(() => {
     const cur = stateRef.current;
     if (isTV || bingoOverlay || isDrawingRef.current || pedraDrawingRef.current || !cur.round_configured || !cur.drawn.length) return;
     resumeAutoAfterBingoRef.current = cur.auto_running || (reviewOverlay && resumeAutoAfterReviewRef.current);
+    resumeAutoAfterReviewRef.current = false;
+    setUndoArmed(false);
+    setResetArmed(false);
     setBingoPrizeConfirmed(false);
     drawSpeechSeqRef.current += 1;
     audioEngine.unlock();
@@ -1457,17 +2499,25 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
   const closeBingo = useCallback(() => {
     if (bingoPrizeConfirmed) return;
+    resumeAutoAfterBingoRef.current = false;
     audioEngine.playClick();
     setBingoOverlay(false);
   }, [bingoPrizeConfirmed]);
 
   const confirmBingoCard = useCallback(() => {
     setBingoPrizeConfirmed(true);
-  }, []);
+    const prizeInfo = getCurrentPrizeInfo(stateRef.current);
+    appendAudit(
+      'bingo_confirmed',
+      `BINGO confirmado — ${prizeInfo.formatted}`,
+      `${stateRef.current.drawn.length} bolas sorteadas`
+    );
+  }, [appendAudit]);
 
   const rejectBingoCard = useCallback(() => {
     if (bingoPrizeConfirmed) return;
     setBingoOverlay(false);
+    appendAudit('bingo_rejected', 'BINGO rejeitado (cartela sem bingo)');
     const resumeAuto = resumeAutoAfterBingoRef.current;
     resumeAutoAfterBingoRef.current = false;
     if (resumeAuto) {
@@ -1487,6 +2537,8 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
   const openCardsModal = useCallback(
     (tab: CardsModalTab = 'scan', cardId?: number | string) => {
+      setUndoArmed(false);
+      setResetArmed(false);
       audioEngine.unlock();
       audioEngine.playClick();
       pauseAutoIfRunning();
@@ -1508,6 +2560,8 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
   }, []);
 
   const openSettingsModal = useCallback(() => {
+    setUndoArmed(false);
+    setResetArmed(false);
     audioEngine.unlock();
     audioEngine.playClick();
     pauseAutoIfRunning();
@@ -1519,17 +2573,228 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     setSettingsModalOpen(false);
   }, []);
 
+  const openIntermissionModal = useCallback(() => {
+    setUndoArmed(false);
+    setResetArmed(false);
+    audioEngine.unlock();
+    audioEngine.playClick();
+    setIntermissionModalOpen(true);
+  }, []);
+
+  const closeIntermissionModal = useCallback(() => {
+    audioEngine.playClick();
+    setIntermissionModalOpen(false);
+  }, []);
+
+  const openEventManagementModal = useCallback(() => {
+    setUndoArmed(false);
+    setResetArmed(false);
+    audioEngine.unlock();
+    audioEngine.playClick();
+    setEventManagementOpen(true);
+  }, []);
+
+  const closeEventManagementModal = useCallback(() => {
+    audioEngine.playClick();
+    setEventManagementOpen(false);
+  }, []);
+
+  const toggleWinnersWall = useCallback(() => {
+    audioEngine.unlock();
+    audioEngine.playClick();
+    setWinnersWallOpen((prev) => {
+      const next = !prev;
+      showToast(next ? 'Mural de Ganhadores exibido na TV.' : 'Mural de Ganhadores fechado na TV.', 2500);
+      return next;
+    });
+  }, [showToast]);
+
+  const recordWinner = useCallback(
+    (input: Omit<WinnerRecord, 'id' | 'at'>) => {
+      const item: WinnerRecord = {
+        ...input,
+        id: `win-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        at: Date.now(),
+      };
+      updateEventData(
+        (prev) => ({
+          ...prev,
+          winners: [item, ...prev.winners],
+        }),
+        true
+      );
+      showToast(`🏆 Ganhador registrado: ${item.winnerName}`, 2800);
+    },
+    [updateEventData, showToast]
+  );
+
+  const removeWinner = useCallback(
+    (id: string) => {
+      audioEngine.playClick();
+      updateEventData((prev) => ({ ...prev, winners: prev.winners.filter((w) => w.id !== id) }), true);
+    },
+    [updateEventData]
+  );
+
+  const createCombosBatch = useCallback(
+    (count: number, cardsPerCombo: number, price: number) => {
+      audioEngine.playClick();
+      updateEventData(
+        (prev) => ({
+          ...prev,
+          defaultComboPrice: Math.max(0, price),
+          defaultCardsPerCombo: Math.max(1, Math.min(12, Math.round(cardsPerCombo))),
+          combos: generateComboBatch(
+            count,
+            cardsPerCombo,
+            price,
+            stateRef.current.card_batch.startId,
+            prev.combos
+          ),
+        }),
+        true
+      );
+      showToast(`${count} combos preparados na gestão.`, 2600);
+    },
+    [updateEventData, showToast]
+  );
+
+  const updateCombo = useCallback(
+    (id: string, patch: Partial<ComboSaleItem>) => {
+      const target = eventDataRef.current.combos.find((c) => c.id === id);
+      if (!target) return;
+      const nextStatus = patch.status ?? target.status;
+      const now = Date.now();
+      const reserveMs = (eventDataRef.current.pixReserveMinutes || 15) * 60_000;
+
+      const updated: ComboSaleItem = {
+        ...target,
+        ...patch,
+        status: nextStatus,
+        reservedUntil:
+          nextStatus === 'reservado'
+            ? patch.reservedUntil ?? target.reservedUntil ?? now + reserveMs
+            : null,
+        paidAt: nextStatus === 'pago' ? patch.paidAt ?? target.paidAt ?? now : null,
+      };
+
+      updateEventData(
+        (prev) => ({
+          ...prev,
+          combos: prev.combos.map((c) => (c.id === id ? updated : c)),
+        }),
+        true
+      );
+
+      if (target.status !== 'pago' && nextStatus === 'pago') {
+        appendAudit(
+          'combo_paid',
+          `Combo #${updated.comboNumber} pago (${updated.buyerName || 'Sem nome'})`,
+          `R$ ${updated.price.toFixed(2)}`
+        );
+      }
+    },
+    [updateEventData, appendAudit]
+  );
+
+  const addExpense = useCallback(
+    (description: string, category: ExpenseCategory, amount: number) => {
+      const cleanDesc = description.trim().slice(0, 100);
+      if (!cleanDesc || !Number.isFinite(amount) || amount < 0) return;
+      audioEngine.playClick();
+      updateEventData(
+        (prev) => ({
+          ...prev,
+          expenses: [
+            {
+              id: `exp-${Date.now().toString(36)}`,
+              description: cleanDesc,
+              category,
+              amount: Math.round(amount * 100) / 100,
+              at: Date.now(),
+            },
+            ...prev.expenses,
+          ],
+        }),
+        true
+      );
+    },
+    [updateEventData]
+  );
+
+  const removeExpense = useCallback(
+    (id: string) => {
+      audioEngine.playClick();
+      updateEventData((prev) => ({ ...prev, expenses: prev.expenses.filter((e) => e.id !== id) }), true);
+    },
+    [updateEventData]
+  );
+
+  const addPixKey = useCallback(
+    (label: string, key: string) => {
+      const cleanKey = key.trim().slice(0, 180);
+      if (!cleanKey) return;
+      audioEngine.playClick();
+      updateEventData(
+        (prev) => ({
+          ...prev,
+          pixKeys: [
+            ...prev.pixKeys,
+            {
+              id: `pix-${Date.now().toString(36)}`,
+              label: label.trim().slice(0, 48) || 'PIX Principal',
+              key: cleanKey,
+            },
+          ],
+        }),
+        true
+      );
+    },
+    [updateEventData]
+  );
+
+  const removePixKey = useCallback(
+    (id: string) => {
+      audioEngine.playClick();
+      updateEventData((prev) => ({ ...prev, pixKeys: prev.pixKeys.filter((p) => p.id !== id) }), true);
+    },
+    [updateEventData]
+  );
+
+  const clearAuditLog = useCallback(() => {
+    audioEngine.playClick();
+    updateEventData((prev) => ({ ...prev, auditLog: [] }), true);
+  }, [updateEventData]);
+
   const closeActiveOverlay = useCallback(() => {
     if (bingoOverlay) closeBingo();
-    else if (reviewOverlay) setReviewOverlay(false);
+    else if (reviewOverlay) closeReview();
+    else if (miniGame.active && !miniGame.drawing) closeMiniGames();
+    else if (eventManagementOpen) setEventManagementOpen(false);
+    else if (intermissionModalOpen) setIntermissionModalOpen(false);
     else if (cardsModalOpen) setCardsModalOpen(false);
     else if (settingsModalOpen) setSettingsModalOpen(false);
     else if (pedraOverlay && !pedraDrawingRef.current) setPedraOverlay(false);
-  }, [bingoOverlay, closeBingo, reviewOverlay, cardsModalOpen, settingsModalOpen, pedraOverlay]);
+  }, [
+    bingoOverlay,
+    closeBingo,
+    reviewOverlay,
+    closeReview,
+    miniGame.active,
+    miniGame.drawing,
+    closeMiniGames,
+    eventManagementOpen,
+    intermissionModalOpen,
+    cardsModalOpen,
+    settingsModalOpen,
+    pedraOverlay,
+  ]);
 
   // ===== PEDRA MAIOR =====
   const openPedraMaior = useCallback(() => {
     resumeAutoAfterBingoRef.current = false;
+    setUndoArmed(false);
+    setResetArmed(false);
     audioEngine.unlock();
     audioEngine.playClick();
     pauseAutoIfRunning();
@@ -1640,6 +2905,84 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     [updateState]
   );
 
+  const addPedraParticipant = useCallback(
+    (customName?: string) => {
+      if (pedraDrawingRef.current) return;
+      if (stateRef.current.pedra_maior.names.length >= PEDRA_COUNT_MAX) {
+        showToast(`Limite máximo de ${PEDRA_COUNT_MAX} participantes atingido.`, 2400);
+        return;
+      }
+      audioEngine.unlock();
+      audioEngine.playClick();
+      updateState(
+        (prev) => {
+          const pm = prev.pedra_maior;
+          if (pm.names.length >= PEDRA_COUNT_MAX) return prev;
+          const nextIdx = pm.names.length;
+          const trimmed = typeof customName === 'string' ? customName.trim().slice(0, 32) : '';
+          const nextLabel =
+            trimmed || (pm.step === 'names' ? '' : `Participante ${nextIdx + 1}`);
+          const nextNames = [...pm.names, nextLabel];
+          const nextResults = [...pm.results, null];
+          const hasTiedSubset = Array.isArray(pm.tied_indices) && pm.tied_indices.length > 0;
+          const nextTiedIndices = hasTiedSubset
+            ? [...pm.tied_indices!, nextIdx]
+            : pm.tied_indices;
+
+          return {
+            ...prev,
+            pedra_maior: {
+              ...pm,
+              count_text: String(nextNames.length),
+              names: nextNames,
+              results: nextResults,
+              ...(nextTiedIndices !== undefined ? { tied_indices: nextTiedIndices } : {}),
+            },
+          };
+        },
+        true
+      );
+    },
+    [updateState, showToast]
+  );
+
+  const removePedraParticipant = useCallback(
+    (index: number) => {
+      if (pedraDrawingRef.current) return;
+      audioEngine.unlock();
+      audioEngine.playClick();
+      updateState(
+        (prev) => {
+          const pm = prev.pedra_maior;
+          if (pm.names.length <= 2 || index < 0 || index >= pm.names.length) return prev;
+          if (pm.step === 'draw' && pm.results[index] !== null && pm.results[index] !== undefined) {
+            return prev;
+          }
+          const nextNames = pm.names.filter((_, i) => i !== index);
+          const nextResults = pm.results.filter((_, i) => i !== index);
+          const nextTiedIndices = Array.isArray(pm.tied_indices)
+            ? pm.tied_indices
+                .filter((i) => i !== index)
+                .map((i) => (i > index ? i - 1 : i))
+            : pm.tied_indices;
+
+          return {
+            ...prev,
+            pedra_maior: {
+              ...pm,
+              count_text: String(nextNames.length),
+              names: nextNames,
+              results: nextResults,
+              ...(nextTiedIndices !== undefined ? { tied_indices: nextTiedIndices } : {}),
+            },
+          };
+        },
+        true
+      );
+    },
+    [updateState]
+  );
+
   const shufflePedraOrder = useCallback(() => {
     if (pedraDrawingRef.current) return;
     audioEngine.unlock();
@@ -1737,6 +3080,11 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
           pedra_maior: {
             ...prev.pedra_maior,
             step: prevStep,
+            results: prev.pedra_maior.step === 'draw'
+              ? Array(prev.pedra_maior.names.length).fill(null)
+              : prev.pedra_maior.results,
+            last_number: prev.pedra_maior.step === 'draw' ? null : prev.pedra_maior.last_number,
+            round: prev.pedra_maior.step === 'draw' ? 1 : prev.pedra_maior.round,
             tied_indices: [],
           },
         };
@@ -1759,7 +3107,17 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
   const completePedraSingleDraw = useCallback(
     (revealedNumber: number) => {
-      if (isTV || !pedraDrawingRef.current) return;
+      if (isTV) {
+        if (!pedraDrawingRef.current) return;
+        pedraDrawingRef.current = false;
+        pedraPendingRef.current = null;
+        pedraCurrentIdxRef.current = null;
+        setPedraDrawing(false);
+        setPedraPendingNumber(null);
+        setPedraCurrentIndex(null);
+        return;
+      }
+      if (!pedraDrawingRef.current) return;
       const targetNum = pedraPendingRef.current ?? revealedNumber;
       const participantIdx = pedraCurrentIdxRef.current;
 
@@ -1777,33 +3135,32 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
       if (participantIdx === null) return;
 
-      let nextPmSnapshot: PedraMaiorState | null = null;
+      // Compute next Pedra Maior state synchronously BEFORE updateState (React 18 batching safety!)
+      const curSnapshot = stateRef.current;
+      const nextResults = [...curSnapshot.pedra_maior.results];
+      nextResults[participantIdx] = targetNum;
+      const nextRemaining = curSnapshot.pedra_maior.remaining.filter((n) => n !== targetNum);
+      const pmFinal: PedraMaiorState = {
+        ...curSnapshot.pedra_maior,
+        results: nextResults,
+        remaining: nextRemaining.length > 0 ? nextRemaining : createShuffledNumberPool(),
+        last_number: targetNum,
+      };
 
-      updateState((prev) => {
-        const nextResults = [...prev.pedra_maior.results];
-        nextResults[participantIdx] = targetNum;
-        const nextRemaining = prev.pedra_maior.remaining.filter((n) => n !== targetNum);
-        const nextPm: PedraMaiorState = {
-          ...prev.pedra_maior,
-          results: nextResults,
-          remaining: nextRemaining.length > 0 ? nextRemaining : createShuffledNumberPool(),
-          last_number: targetNum,
-        };
-        nextPmSnapshot = nextPm;
-        return {
+      updateState(
+        (prev) => ({
           ...prev,
-          pedra_maior: nextPm,
-        };
-      }, true);
+          pedra_maior: pmFinal,
+        }),
+        true
+      );
 
       audioEngine.setCageSpinIntensity(0);
       audioEngine.playRevealChime(numberToLetter(targetNum));
 
-      const pmFinal = nextPmSnapshot ?? stateRef.current.pedra_maior;
       const nextStatus = computePedraStatus(pmFinal);
       const winnerName = nextStatus.winnerIndex === null ? null : pmFinal.names[nextStatus.winnerIndex];
-      const cur = stateRef.current;
-      const prize = cur.total_prizes === 1 ? 'prêmio único' : `prêmio ${cur.current_prize_index}`;
+      const prize = curSnapshot.total_prizes === 1 ? 'prêmio único' : `prêmio ${curSnapshot.current_prize_index}`;
 
       audioEngine
         .speakBall(targetNum)
@@ -1814,7 +3171,7 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
         })
         .catch(() => {});
     },
-    [isTV, updateState]
+    [isTV, updateState, showToast]
   );
 
   const startPedraSingleDraw = useCallback(() => {
@@ -1895,10 +3252,8 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
 
   const pedraStatus = useMemo(() => computePedraStatus(state.pedra_maior), [state.pedra_maior]);
 
-  // ===== GLOBAL KEYBOARD SHORTCUTS (Operator Mode) =====
+  // ===== GLOBAL KEYBOARD SHORTCUTS (Operator & TV Fullscreen) =====
   useEffect(() => {
-    if (isTV) return;
-
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       const isInputFocused =
@@ -1908,13 +3263,24 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
           target.tagName === 'SELECT' ||
           target.isContentEditable);
 
+      if (isTV) {
+        if (!isInputFocused && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          toggleFullscreen();
+        }
+        return;
+      }
+
       if (e.key === 'Escape') {
         if (isInputFocused) {
           target?.blur();
         }
         if (roundSetupOpen && stateRef.current.round_configured) setRoundSetupManualOpen(false);
         else if (bingoOverlay) closeBingo();
-        else if (reviewOverlay) setReviewOverlay(false);
+        else if (reviewOverlay) closeReview();
+        else if (miniGame.active && !miniGame.drawing) closeMiniGames();
+        else if (eventManagementOpen) setEventManagementOpen(false);
+        else if (intermissionModalOpen) setIntermissionModalOpen(false);
         else if (cardsModalOpen) setCardsModalOpen(false);
         else if (settingsModalOpen) setSettingsModalOpen(false);
         else if (pedraOverlay && !pedraDrawingRef.current) setPedraOverlay(false);
@@ -1953,10 +3319,23 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
       } else if (lower === 'f') {
         e.preventDefault();
         toggleFullscreen();
+      } else if (lower === 'r') {
+        if (!anyOverlayOpen) {
+          e.preventDefault();
+          repeatCurrentBall();
+        }
+      } else if (lower === 'm') {
+        e.preventDefault();
+        toggleMute();
       } else if (lower === 'z') {
         if (!anyOverlayOpen) {
           e.preventDefault();
           requestUndoLastDraw();
+        }
+      } else if (lower === 'i') {
+        if (!anyOverlayOpen) {
+          e.preventDefault();
+          openIntermissionModal();
         }
       }
     };
@@ -1972,6 +3351,10 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     pedraOverlay,
     cardsModalOpen,
     settingsModalOpen,
+    intermissionModalOpen,
+    eventManagementOpen,
+    miniGame.active,
+    miniGame.drawing,
     startDraw,
     toggleAutoRunning,
     startPedraSingleDraw,
@@ -1979,25 +3362,292 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     closeBingo,
     openReview,
     closeReview,
+    closeMiniGames,
     toggleFullscreen,
+    repeatCurrentBall,
+    toggleMute,
     requestUndoLastDraw,
+    openIntermissionModal,
   ]);
+
+  remoteDispatchRef.current = (cmd: RemoteCommandPayload) => {
+    if (isTV) return;
+    audioEngine.unlock();
+    const cur = stateRef.current;
+    switch (cmd.action) {
+      case 'draw':
+        if (cur.intermission.active) {
+          updateIntermission({ active: false, endsAt: null });
+        }
+        if (cur.auto_mode) {
+          toggleAutoRunning();
+        } else {
+          startDraw();
+        }
+        showToast('📱 Remoto: Sorteio acionado', 1800);
+        break;
+      case 'repeat':
+        repeatCurrentBall();
+        showToast('📱 Remoto: Repetindo bola', 1800);
+        break;
+      case 'undo':
+        if (!isDrawingRef.current && cur.drawn.length > 0) {
+          executeUndoLastDraw();
+        }
+        break;
+      case 'toggle_auto':
+        if (cur.auto_mode) {
+          toggleAutoRunning();
+        } else {
+          setAutoRunning(true);
+        }
+        showToast('📱 Remoto: Modo automático alternado', 1800);
+        break;
+      case 'set_auto_mode':
+        if (typeof cmd.bool === 'boolean') {
+          setAutoMode(cmd.bool);
+        }
+        break;
+      case 'set_auto_interval':
+        if (typeof cmd.value === 'number') {
+          setAutoInterval(cmd.value);
+        }
+        break;
+      case 'bingo':
+        triggerBingo();
+        showToast('📱 Remoto: BINGO acionado!', 2200);
+        break;
+      case 'bingo_confirm_card':
+        if (bingoOverlay && !bingoPrizeConfirmed) {
+          confirmBingoCard();
+          showToast('📱 Remoto: BINGO confirmado!', 2400);
+        }
+        break;
+      case 'bingo_reject_card':
+        if (bingoOverlay && !bingoPrizeConfirmed) {
+          rejectBingoCard();
+        }
+        break;
+      case 'bingo_complete_prize':
+        if (bingoOverlay || pedraOverlay) {
+          completeCurrentPrize();
+        }
+        break;
+      case 'bingo_record_winner': {
+        const cleanWinner = typeof cmd.text === 'string' ? cmd.text.trim() : '';
+        if (!cleanWinner) break;
+        const prizeInfo = getCurrentPrizeInfo(cur);
+        const patternSummary =
+          cur.game_mode === 'na_louca'
+            ? formatNaLoucaLabel(cur.na_louca_target)
+            : cur.game_mode === 'pe_frio'
+              ? 'Pé Frio (0 acertos)'
+              : formatActivePatternsSummary(normalizeActivePatterns(cur.active_patterns, cur.pattern_id));
+        recordWinner({
+          roundNumber: cur.round_number,
+          roundLabel: cur.round_label || undefined,
+          prizeIndex: prizeInfo.index,
+          prizeTitle: prizeInfo.title || prizeInfo.label,
+          prizeValue: prizeInfo.value || undefined,
+          winnerName: cleanWinner,
+          cardCode: cmd.secondaryText || undefined,
+          patternSummary,
+          ballsCount: cur.drawn.length,
+        });
+        break;
+      }
+      case 'bingo_start_pedra':
+        startPedraFromVerifiedWinners(cmd.value ?? 2);
+        break;
+      case 'review':
+        if (reviewOverlay) closeReview();
+        else openReview();
+        break;
+      case 'review_mode':
+        setReviewViewMode(cmd.mode === 'order' ? 'order' : 'grid');
+        if (!reviewOverlay) openReview();
+        break;
+      case 'close_overlay':
+        closeActiveOverlay();
+        break;
+      case 'sfx':
+        if (cmd.effect) {
+          playSoundboard(cmd.effect);
+          showToast(`📱 Remoto: Efeito ${cmd.effect}`, 1600);
+        }
+        break;
+      case 'intermission_toggle':
+        toggleIntermission();
+        break;
+      case 'intermission_preset': {
+        const now = Date.now();
+        if (cmd.mode === 'break5') {
+          updateIntermission({
+            active: true,
+            title: 'Intervalo do Evento',
+            message: 'Voltamos em 5 minutos com a próxima rodada! Aproveite para garantir novas cartelas.',
+            endsAt: now + 5 * 60_000,
+          });
+        } else if (cmd.mode === 'cards') {
+          updateIntermission({
+            active: true,
+            title: 'Venda de Cartelas Aberta!',
+            message: 'Garanta sua cartela ou combo com nossa equipe antes do início da próxima rodada!',
+            endsAt: null,
+          });
+        } else if (cmd.mode === 'pix') {
+          updateIntermission({
+            active: true,
+            title: 'Pagamento via PIX',
+            message: 'Escaneie o QR Code na tela para pagar seu combo ou cartela com rapidez!',
+            endsAt: null,
+          });
+        } else if (cmd.mode === 'next_round') {
+          updateIntermission({
+            active: true,
+            title: 'Próxima Rodada em Breve',
+            message: 'Preparem suas cartelas! O próximo sorteio começa já já.',
+            endsAt: now + 3 * 60_000,
+          });
+        }
+        break;
+      }
+      case 'intermission_timer':
+        if (typeof cmd.value === 'number') {
+          if (cmd.value <= 0) {
+            updateIntermission({ endsAt: null });
+          } else {
+            const base = Math.max(Date.now(), cur.intermission.endsAt ?? Date.now());
+            updateIntermission({ active: true, endsAt: base + cmd.value * 60_000 });
+          }
+        }
+        break;
+      case 'pedra_open':
+        openPedraMaior();
+        break;
+      case 'pedra_set_count':
+        if (!pedraDrawingRef.current && typeof cmd.value === 'number') {
+          const count = Math.max(2, Math.min(PEDRA_COUNT_MAX, Math.round(cmd.value)));
+          updateState(
+            (prev) => {
+              const names = Array.from({ length: count }, (_, idx) => {
+                const existing = prev.pedra_maior.names[idx]?.trim();
+                return existing || `Participante ${idx + 1}`;
+              });
+              return {
+                ...prev,
+                pedra_maior: {
+                  ...prev.pedra_maior,
+                  step: 'names',
+                  count_text: String(count),
+                  names,
+                  results: Array(count).fill(null),
+                  remaining: createShuffledNumberPool(),
+                  last_number: null,
+                  round: 1,
+                  tied_indices: [],
+                },
+              };
+            },
+            true
+          );
+          if (!pedraOverlay) setPedraOverlay(true);
+        }
+        break;
+      case 'pedra_set_name':
+        if (!pedraDrawingRef.current && typeof cmd.value === 'number') {
+          setPedraName(cmd.value, cmd.text ?? '');
+        }
+        break;
+      case 'pedra_add_participant':
+        addPedraParticipant(cmd.text);
+        break;
+      case 'pedra_remove_participant':
+        if (typeof cmd.value === 'number') {
+          removePedraParticipant(cmd.value);
+        }
+        break;
+      case 'pedra_shuffle':
+        shufflePedraOrder();
+        break;
+      case 'pedra_start_draw':
+        startPedraDrawPhase();
+        break;
+      case 'pedra_draw_next':
+        startPedraSingleDraw();
+        break;
+      case 'pedra_tiebreaker':
+        startPedraTieBreaker();
+        break;
+      case 'pedra_finish_next_round':
+        startNextRoundSetup();
+        break;
+      case 'minigame_open':
+        openMiniGames();
+        break;
+      case 'minigame_tab':
+        if (cmd.mode === 'bicho' || cmd.mode === 'nomes') {
+          setMiniGameTab(cmd.mode);
+        }
+        break;
+      case 'minigame_spin':
+        startMiniGameSpin();
+        break;
+      case 'minigame_close':
+        closeMiniGames();
+        break;
+      case 'winners_wall_toggle':
+        toggleWinnersWall();
+        break;
+      case 'round_quick_start':
+        if (roundSetupOpenRef.current) {
+          configureAndStartRound(cur.active_patterns, cur.total_prizes, cur.custom_pattern, cur.prizes);
+        }
+        break;
+      case 'audio_toggle_narrator':
+        setNarratorEnabled(!cur.narrator_enabled);
+        break;
+      case 'audio_toggle_sfx':
+        setSfxEnabled(!cur.sfx_enabled);
+        break;
+      case 'audio_toggle_bgm':
+        setBgmEnabled(!cur.bgm_enabled);
+        break;
+      case 'audio_set_volume':
+        if (typeof cmd.value === 'number') {
+          setVolume(cmd.value);
+        }
+        break;
+      default:
+        break;
+    }
+  };
 
   return {
     state,
     hydrated,
     isDrawing,
     pendingNumber,
+    tvSpinDuration,
     autoProgress,
+    narratorSpeaking,
     roundSetupOpen,
     bingoOverlay,
     bingoPrizeConfirmed,
     reviewOverlay,
+    reviewViewMode,
+    setReviewViewMode,
     pedraOverlay,
     cardsModalOpen,
     cardsModalTab,
     verifyCardId,
     settingsModalOpen,
+    intermissionModalOpen,
+    eventManagementOpen,
+    winnersWallOpen,
+    tvWinnersWallList,
+    eventData,
+    miniGame,
     pedraDrawing,
     pedraPendingNumber,
     pedraCurrentIndex,
@@ -2005,8 +3655,11 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     resetArmed,
     undoArmed,
     wsConnected,
+    tvClientCount,
+    remoteClientCount,
     isFullscreen,
     toastMessage,
+    porUmaBolaStats,
 
     // Round Setup & Multi-Prize Progression
     configureAndStartRound,
@@ -2018,6 +3671,8 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     // Main draw
     startDraw,
     completeDraw,
+    repeatCurrentBall,
+    toggleMute,
     requestUndoLastDraw,
     requestResetGame,
     resetGameImmediate,
@@ -2033,10 +3688,27 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     setVoiceId,
     setGlobeTheme,
     setSpinDuration,
+    setActivePatterns,
+    toggleActivePattern,
+    selectAllPatterns,
     setPatternId,
     toggleCustomPatternCell,
+    setHdmiKeepAlive,
     setEventTitle,
+    setEventSubtitle,
+    setEventHonoree,
     setCardSeed,
+    updateCardBatch,
+    rotateNaLoucaPattern,
+    setEventLogo,
+    setSponsors,
+    setEventTheme,
+    setTickerEnabled,
+    setBgmEnabled,
+    setBgmVolume,
+    playSoundboard,
+    updateIntermission,
+    toggleIntermission,
     showToast,
 
     // Overlays
@@ -2053,6 +3725,29 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     closeCardsModal,
     openSettingsModal,
     closeSettingsModal,
+    openIntermissionModal,
+    closeIntermissionModal,
+    openEventManagementModal,
+    closeEventManagementModal,
+    toggleWinnersWall,
+    recordWinner,
+    removeWinner,
+    createCombosBatch,
+    updateCombo,
+    addExpense,
+    removeExpense,
+    addPixKey,
+    removePixKey,
+    clearAuditLog,
+    openMiniGames,
+    closeMiniGames,
+    setMiniGameTab,
+    setMiniGameTitle,
+    generateMiniGameEntries,
+    updateMiniGameBuyer,
+    toggleMiniGameEliminated,
+    clearMiniGameHistory,
+    startMiniGameSpin,
     closeActiveOverlay,
     toggleFullscreen,
 
@@ -2063,6 +3758,8 @@ export function useBingoStore(options: { isTV?: boolean } = {}) {
     setPedraCountText,
     confirmPedraCount,
     setPedraName,
+    addPedraParticipant,
+    removePedraParticipant,
     shufflePedraOrder,
     reshufflePedraOrder,
     startPedraDrawPhase,

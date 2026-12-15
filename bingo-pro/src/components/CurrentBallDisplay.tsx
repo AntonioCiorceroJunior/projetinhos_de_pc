@@ -1,12 +1,13 @@
 import React from 'react';
-import { Sparkles, Trophy } from 'lucide-react';
+import { Sparkles, Volume2 } from 'lucide-react';
 import {
   BingoPatternId,
   COLUMN_COLORS,
+  GameMode,
   numberToLetter,
 } from '../types';
 import { formatBallCalloutPt } from '../utils/numbers';
-import { PATTERN_MAP } from '../utils/patterns';
+import { formatActivePatternsSummary, normalizeActivePatterns } from '../utils/patterns';
 import { PatternPreview } from './PatternPreview';
 
 interface CurrentBallDisplayProps {
@@ -14,14 +15,15 @@ interface CurrentBallDisplayProps {
   isDrawing: boolean;
   finished: boolean;
   patternId: BingoPatternId;
+  activePatterns?: BingoPatternId[];
   customPattern: boolean[][];
-  roundNumber?: number;
-  currentPrizeIndex?: number;
-  totalPrizes?: number;
+  gameMode?: GameMode;
+  naLoucaTarget?: number;
   autoMode?: boolean;
   autoRunning?: boolean;
   autoProgress?: number;
   tvMode?: boolean;
+  onRepeatBall?: () => void;
 }
 
 export const CurrentBallDisplay: React.FC<CurrentBallDisplayProps> = ({
@@ -29,50 +31,27 @@ export const CurrentBallDisplay: React.FC<CurrentBallDisplayProps> = ({
   isDrawing,
   finished,
   patternId,
+  activePatterns,
   customPattern,
-  roundNumber = 1,
-  currentPrizeIndex = 1,
-  totalPrizes = 1,
+  gameMode = 'normal',
+  naLoucaTarget = 5,
   autoMode = false,
   autoRunning = false,
   autoProgress = 0,
   tvMode = false,
+  onRepeatBall,
 }) => {
   const letter = currentNumber !== null ? numberToLetter(currentNumber) : null;
   const palette = letter ? COLUMN_COLORS[letter] : null;
-  const patternDef = PATTERN_MAP[patternId];
-  const prizeLabel =
-    totalPrizes <= 1
-      ? 'Prêmio Único'
-      : `Prêmio ${currentPrizeIndex} de ${totalPrizes}`;
+  const normalizedPatterns = normalizeActivePatterns(activePatterns, patternId);
+  const patternSummary = formatActivePatternsSummary(normalizedPatterns);
 
   return (
     <section
-      className={`current-ball-card ${isDrawing ? 'is-drawing' : ''} ${tvMode ? 'current-ball-card--tv' : ''}`}
+      className={`current-ball-card current-ball-card--split ${isDrawing ? 'is-drawing' : ''} ${tvMode ? 'current-ball-card--tv' : ''}`}
       aria-live="polite"
     >
-      {/* Active Prize Corner Badge */}
-      <div
-        className="current-prize-badge"
-        title={`Rodada ${roundNumber} — ${prizeLabel}`}
-      >
-        <Trophy size={tvMode ? 16 : 13} />
-        <span>
-          <strong>{prizeLabel}</strong>
-        </span>
-      </div>
-
-      {/* Active Pattern Corner Preview */}
-      <div className="current-pattern-corner" title={patternDef.name}>
-        <PatternPreview
-          patternId={patternId}
-          customPattern={customPattern}
-          size={tvMode ? 'md' : 'sm'}
-        />
-        <span className="current-pattern-label">{patternDef.shortName}</span>
-      </div>
-
-      {/* Main Broadcast Readout */}
+      {/* Left: Main Broadcast Readout (never overlaps pattern panel) */}
       <div className="current-ball-main">
         {isDrawing ? (
           <div className="ball-drawing-state">
@@ -100,6 +79,18 @@ export const CurrentBallDisplay: React.FC<CurrentBallDisplayProps> = ({
               <span className="ball-giant-number">
                 {String(currentNumber).padStart(2, '0')}
               </span>
+              {!tvMode && onRepeatBall && (
+                <button
+                  type="button"
+                  className="repeat-ball-chip"
+                  onClick={onRepeatBall}
+                  title="Repetir voz da última pedra (R)"
+                  aria-label="Repetir voz da última pedra"
+                >
+                  <Volume2 size={15} />
+                  <span>Repetir</span>
+                </button>
+              )}
             </div>
             <div className="ball-callout-pt">{formatBallCalloutPt(currentNumber)}</div>
           </div>
@@ -111,6 +102,51 @@ export const CurrentBallDisplay: React.FC<CurrentBallDisplayProps> = ({
               {tvMode ? 'Aguardando início da rodada' : 'Pressione SORTEAR ou Espaço'}
             </span>
           </div>
+        )}
+      </div>
+
+      {/* Right: Dedicated Multi-Pattern Preview or Free Mode Badge */}
+      <div
+        className="current-pattern-panel"
+        title={
+          gameMode === 'na_louca'
+            ? `${naLoucaTarget} na Louca — vale a cartela inteira (qualquer posição)`
+            : gameMode === 'pe_frio'
+              ? 'Modo Pé Frio — vence quem permanecer com 0 acertos'
+              : `Padrões válidos: ${patternSummary}`
+        }
+      >
+        {gameMode === 'na_louca' ? (
+          <>
+            <span className="current-pattern-kicker">MODO LIVRE</span>
+            <div className="current-mode-badge-box">
+              <strong className="current-mode-badge-num">{naLoucaTarget}</strong>
+              <span className="current-mode-badge-sub">NA LOUCA</span>
+              {tvMode && <small className="current-mode-badge-hint">Qualquer posição</small>}
+            </div>
+          </>
+        ) : gameMode === 'pe_frio' ? (
+          <>
+            <span className="current-pattern-kicker">MODO ESPECIAL</span>
+            <div className="current-mode-badge-box is-pe-frio">
+              <strong className="current-mode-badge-num">❄️</strong>
+              <span className="current-mode-badge-sub">PÉ FRIO</span>
+              {tvMode && <small className="current-mode-badge-hint">0 acertos</small>}
+            </div>
+          </>
+        ) : (
+          <>
+            <span className="current-pattern-kicker">
+              {normalizedPatterns.length > 1 ? `VALENDO (${normalizedPatterns.length})` : 'PADRÃO'}
+            </span>
+            <PatternPreview
+              patternId={normalizedPatterns[0]}
+              patternIds={normalizedPatterns}
+              customPattern={customPattern}
+              size={tvMode ? 'md' : 'sm'}
+              showCycleLabel
+            />
+          </>
         )}
       </div>
 

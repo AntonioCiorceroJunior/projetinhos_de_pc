@@ -13,6 +13,8 @@ interface ReviewOverlayProps {
   currentNumber: number | null;
   onClose: () => void;
   onOpenVerifyCard?: () => void;
+  viewMode?: 'grid' | 'order';
+  onChangeViewMode?: (mode: 'grid' | 'order') => void;
   tvMode?: boolean;
 }
 
@@ -22,9 +24,16 @@ export const ReviewOverlay: React.FC<ReviewOverlayProps> = ({
   currentNumber,
   onClose,
   onOpenVerifyCard,
+  viewMode: controlledViewMode,
+  onChangeViewMode,
   tvMode = false,
 }) => {
-  const [viewMode, setViewMode] = useState<'grid' | 'order'>('grid');
+  const [localViewMode, setLocalViewMode] = useState<'grid' | 'order'>('grid');
+  const viewMode = controlledViewMode ?? localViewMode;
+  const setViewMode = (next: 'grid' | 'order') => {
+    setLocalViewMode(next);
+    onChangeViewMode?.(next);
+  };
 
   if (!open) return null;
 
@@ -39,28 +48,34 @@ export const ReviewOverlay: React.FC<ReviewOverlayProps> = ({
         </div>
 
         <div className="review-controls">
-          <div className="segmented-control" role="tablist">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'grid'}
-              className={`seg-btn ${viewMode === 'grid' ? 'is-active' : ''}`}
-              onClick={() => setViewMode('grid')}
-            >
-              <Grid3X3 size={15} />
-              <span>Grade B-I-N-G-O</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={viewMode === 'order'}
-              className={`seg-btn ${viewMode === 'order' ? 'is-active' : ''}`}
-              onClick={() => setViewMode('order')}
-            >
-              <ListOrdered size={15} />
-              <span>Ordem de Sorteio</span>
-            </button>
-          </div>
+          {!tvMode ? (
+            <div className="segmented-control" role="tablist">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'grid'}
+                className={`seg-btn ${viewMode === 'grid' ? 'is-active' : ''}`}
+                onClick={() => setViewMode('grid')}
+              >
+                <Grid3X3 size={15} />
+                <span>Grade B-I-N-G-O</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={viewMode === 'order'}
+                className={`seg-btn ${viewMode === 'order' ? 'is-active' : ''}`}
+                onClick={() => setViewMode('order')}
+              >
+                <ListOrdered size={15} />
+                <span>Ordem de Sorteio</span>
+              </button>
+            </div>
+          ) : (
+            <span className="review-counter">
+              {viewMode === 'grid' ? 'Grade B-I-N-G-O' : 'Ordem de Sorteio'}
+            </span>
+          )}
 
           {!tvMode && onOpenVerifyCard && (
             <button

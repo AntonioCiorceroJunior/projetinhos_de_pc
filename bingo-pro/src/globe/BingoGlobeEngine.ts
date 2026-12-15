@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import RAPIER from '@dimforge/rapier3d-compat';
 import type { GlobeDrawPhase, GlobeTheme } from '../types';
-import { getBallFinishMap, getBallTexture } from './BallTextureFactory';
+import { getBallFinishMap, getBallTexture, getHeroBallTexture } from './BallTextureFactory';
 import {
   BALL_RADIUS,
   buildBingoCage,
@@ -122,6 +122,7 @@ export class BingoGlobeEngine {
   private shadowPlane: THREE.Mesh | null = null;
 
   // Lights
+  private keyLight: THREE.DirectionalLight | null = null;
   private rimLight: THREE.DirectionalLight | null = null;
   private underGlowLight: THREE.PointLight | null = null;
   private heroSpotLight: THREE.PointLight | null = null;
@@ -138,7 +139,10 @@ export class BingoGlobeEngine {
 
   // Animation & timing
   private rafId: number | null = null;
+  private paused = false;
+  private docHidden = false;
   private lastFrameTime = 0;
+  private lastRemainingCount = 0;
   private elapsedTime = 0;
   private physicsAccumulator = 0;
   private cageAngle = 0;
@@ -167,6 +171,7 @@ export class BingoGlobeEngine {
   private drawRevealFired = false;
   private extractStartPos = new THREE.Vector3();
   private extractStartQuat = new THREE.Quaternion();
+  private revealStartQuat = new THREE.Quaternion();
   private prevChutePos = new THREE.Vector3();
 
   // Hero ball & golden halo presentation
@@ -188,10 +193,14 @@ export class BingoGlobeEngine {
   private resizeObserver: ResizeObserver | null = null;
   private boundPointerMove: (e: PointerEvent) => void;
   private boundPointerLeave: () => void;
+  private boundVisibilityChange: () => void;
+  private boundContextLost: (e: Event) => void;
+  private boundContextRestored: () => void;
 
   // Reusable scratch math objects (zero per-frame allocations)
   private readonly tmpVecA = new THREE.Vector3();
   private readonly tmpVecB = new THREE.Vector3();
+  private readonly tmpVecC = new THREE.Vector3();
   private readonly tmpQuatA = new THREE.Quaternion();
   private readonly tmpQuatB = new THREE.Quaternion();
 
@@ -200,6 +209,7 @@ export class BingoGlobeEngine {
     this.theme = options.initialTheme;
     this.compact = !!options.compact;
     this.desiredRemaining = [...options.initialRemaining];
+    this.lastRemainingCount = this.desiredRemaining.length;
     this.desiredCurrent = options.initialCurrent;
     this.onPhaseChange = options.onPhaseChange;
     this.onSpinIntensity = options.onSpinIntensity;
@@ -209,6 +219,21 @@ export class BingoGlobeEngine {
 
     this.boundPointerMove = this.handlePointerMove.bind(this);
     this.boundPointerLeave = this.handlePointerLeave.bind(this);
+    this.boundVisibilityChange = () => {
+      this.docHidden = typeof document !== 'undefined' && document.hidden;
+      this.updateLoopState();
+    };
+    this.boundContextLost = (e: Event) => {
+      e.preventDefault();
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+      this.onError?.(new Error('Contexto gráfico 3D suspenso pelo sistema.'));
+    };
+    this.boundContextRestored = () => {
+      this.updateLoopState();
+    };
 
     void this.init();
   }
@@ -249,7 +274,7 @@ export class BingoGlobeEngine {
       }
 
       this.lastFrameTime = performance.now();
-      this.animate(this.lastFrameTime);
+      this.updateLoopState();
       this.onReady?.();
     } catch (err) {
       if (this.disposed) return;
@@ -279,6 +304,8 @@ export class BingoGlobeEngine {
     renderer.domElement.style.width = '100%';
     renderer.domElement.style.height = '100%';
     renderer.domElement.style.display = 'block';
+    renderer.domElement.addEventListener('webglcontextlost', this.boundContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', this.boundContextRestored);
     this.container.appendChild(renderer.domElement);
     this.renderer = renderer;
 
@@ -315,6 +342,7 @@ export class BingoGlobeEngine {
     keyLight.shadow.camera.bottom = -4.5;
     keyLight.shadow.bias = -0.0005;
     scene.add(keyLight);
+    this.keyLight = keyLight;
 
     const fillLight = new THREE.DirectionalLight(0xc2f5da, 0.82);
     fillLight.position.set(-5.8, 2.4, 4.2);
@@ -557,6 +585,25 @@ export class BingoGlobeEngine {
 
     this.container.addEventListener('pointermove', this.boundPointerMove, { passive: true });
     this.container.addEventListener('pointerleave', this.boundPointerLeave, { passive: true });
+    document.addEventListener('visibilitychange', this.boundVisibilityChange);
+  }
+
+  public setPaused(paused: boolean): void {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    this.updateLoopState();
+  }
+
+  private updateLoopState(): void {
+    if (this.disposed || !this.initialized) return;
+    const shouldRun = !this.paused && !this.docHidden;
+    if (shouldRun && this.rafId === null) {
+      this.lastFrameTime = performance.now();
+      this.rafId = requestAnimationFrame(this.animate);
+    } else if (!shouldRun && this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
   }
 
   private handleResize(width: number, height: number): void {
@@ -693,13 +740,17 @@ export class BingoGlobeEngine {
 
     const targetSet = new Set(numbers);
 
-    // If the parent has committed the draw (target is no longer in remainingNumbers)
-    // OR performed a full reset (many balls added back at once), clear the extraction lock.
+    // Clear extraction lock if committed, reset, or an Undo re-inserted a ball while idle
     if (this.recentlyExtractedNumber !== null) {
-      if (!targetSet.has(this.recentlyExtractedNumber) || numbers.length > this.balls.size + 2) {
+      if (
+        !targetSet.has(this.recentlyExtractedNumber) ||
+        numbers.length > this.balls.size + 2 ||
+        (!this.drawActive && numbers.length > this.lastRemainingCount)
+      ) {
         this.recentlyExtractedNumber = null;
       }
     }
+    this.lastRemainingCount = numbers.length;
 
     // Never re-insert the extracted ball back into the interior cage during chute/reveal
     // or during the brief tick before React commits the updated remainingNumbers list.
@@ -731,9 +782,25 @@ export class BingoGlobeEngine {
 
     if (toSpawn.length === 0) return;
 
+    const maxSafeR = CAGE_RADIUS - BALL_RADIUS - 0.14;
+
+    // For single/small re-insertions (Undo), drop gently from upper hemisphere to avoid bottom overlap
+    if (toSpawn.length <= 3) {
+      for (let i = 0; i < toSpawn.length; i++) {
+        const angle = (i * 2.1) + Math.random() * 0.5;
+        const rOffset = Math.min(0.55, maxSafeR * 0.35);
+        const dropPos = new THREE.Vector3(
+          CAGE_CENTER.x + Math.cos(angle) * rOffset,
+          CAGE_CENTER.y + maxSafeR * 0.55,
+          CAGE_CENTER.z + Math.sin(angle) * rOffset
+        );
+        this.spawnInteriorBall(toSpawn[i], dropPos);
+      }
+      return;
+    }
+
     // Arrange newly spawned balls on a clean non-overlapping 3D lattice inside the sphere
     const spacing = BALL_RADIUS * 2.18;
-    const maxSafeR = CAGE_RADIUS - BALL_RADIUS - 0.14;
     const spawnPositions: THREE.Vector3[] = [];
 
     for (let y = -maxSafeR + 0.15; y <= maxSafeR - 0.15; y += spacing) {
@@ -840,7 +907,7 @@ export class BingoGlobeEngine {
   private bindHeroTexture(num: number): void {
     if (!this.heroBallMaterial) return;
     this.heroBallNumber = num;
-    this.heroBallMaterial.map = getBallTexture(num);
+    this.heroBallMaterial.map = getHeroBallTexture(num);
     this.heroBallMaterial.needsUpdate = true;
   }
 
@@ -889,7 +956,10 @@ export class BingoGlobeEngine {
   // =========================================================================
 
   private animate = (nowMs: number): void => {
-    if (this.disposed) return;
+    if (this.disposed || this.paused || this.docHidden) {
+      this.rafId = null;
+      return;
+    }
     this.rafId = requestAnimationFrame(this.animate);
 
     const rawDt = (nowMs - this.lastFrameTime) / 1000;
@@ -1158,6 +1228,7 @@ export class BingoGlobeEngine {
         // Guard against extreme frame skips bypassing chute start
         this.beginChuteExtraction(this.drawTargetNumber);
       }
+      this.revealStartQuat.copy(this.heroBallMesh?.quaternion ?? IDENTITY_QUAT);
       this.setDrawPhase('revealing');
     }
 
@@ -1229,7 +1300,7 @@ export class BingoGlobeEngine {
     const disp = this.tmpVecB.subVectors(targetPos, this.prevChutePos);
     const dist = disp.length();
     if (dist > 1e-4) {
-      const rollAxis = new THREE.Vector3().crossVectors(WORLD_UP, disp).normalize();
+      const rollAxis = this.tmpVecC.crossVectors(WORLD_UP, disp).normalize();
       if (rollAxis.lengthSq() > 0.01) {
         const rollAngle = dist / BALL_RADIUS;
         this.tmpQuatA.setFromAxisAngle(rollAxis, rollAngle);
@@ -1252,8 +1323,12 @@ export class BingoGlobeEngine {
     const targetScale = 1.0 + (2.38 - 1.0) * scaleK;
     this.heroGroup.scale.setScalar(targetScale);
 
-    // Smoothly align front medallion (+Z) directly toward the viewer!
-    this.heroBallMesh.quaternion.slerp(IDENTITY_QUAT, Math.min(1, 0.14 + u * 0.35));
+    // Framerate-independent alignment of front medallion (+Z) toward viewer
+    this.heroBallMesh.quaternion.slerpQuaternions(
+      this.revealStartQuat,
+      IDENTITY_QUAT,
+      easeOutCubic(u)
+    );
 
     // Bloom golden halo glow & spotlight
     const glow = easeOutCubic(u);
@@ -1400,6 +1475,7 @@ export class BingoGlobeEngine {
 
     this.container.removeEventListener('pointermove', this.boundPointerMove);
     this.container.removeEventListener('pointerleave', this.boundPointerLeave);
+    document.removeEventListener('visibilitychange', this.boundVisibilityChange);
 
     // Silence any looping spin rattle sound on unmount
     if (this.lastReportedNonZeroSpin) {
@@ -1444,9 +1520,14 @@ export class BingoGlobeEngine {
     this.paddleCollidersA = [];
     this.paddleCollidersB = [];
 
-    // Dispose WebGL renderer and detach canvas
+    // Dispose WebGL renderer, shadow map, and detach canvas
+    this.keyLight?.shadow.map?.dispose();
+    this.keyLight = null;
     if (this.renderer) {
       const domEl = this.renderer.domElement;
+      domEl.removeEventListener('webglcontextlost', this.boundContextLost);
+      domEl.removeEventListener('webglcontextrestored', this.boundContextRestored);
+      this.renderer.forceContextLoss();
       this.renderer.dispose();
       if (domEl.parentNode === this.container) {
         this.container.removeChild(domEl);

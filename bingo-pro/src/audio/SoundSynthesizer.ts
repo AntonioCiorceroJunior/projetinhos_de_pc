@@ -1,4 +1,4 @@
-import type { BingoLetter } from '../types';
+import type { BingoLetter, SoundboardEffect } from '../types';
 
 interface WebkitWindow extends Window {
   webkitAudioContext?: typeof AudioContext;
@@ -36,16 +36,129 @@ function clamp(value: number, min: number, max: number): number {
 
 export class SoundSynthesizer {
   private ctx: AudioContext | null = null;
-  private masterGain: GainNode | null = null;
+  private sfxBus: GainNode | null = null;
+  private voiceBus: GainNode | null = null;
+  private bgmBus: GainNode | null = null;
+  private bgmDuckGain: GainNode | null = null;
   private limiter: DynamicsCompressorNode | null = null;
   private whiteNoiseBuffer: AudioBuffer | null = null;
   private pinkNoiseBuffer: AudioBuffer | null = null;
+  private keepAliveSource: AudioBufferSourceNode | null = null;
+  private keepAliveGain: GainNode | null = null;
   private cageNodes: CageNodes | null = null;
 
   private sfxEnabled = true;
+  private sfxDucked = false;
+  private bgmEnabled = false;
+  private bgmVolume = 0.25;
+  private bgmDuckCount = 0;
+  private bgmTimer: ReturnType<typeof setInterval> | null = null;
+  private bgmStep = 0;
+  private hdmiKeepAlive = true;
   private volume = 0.85;
   private currentCageIntensity = 0;
   private lastClackTimeMs = 0;
+  private routeListenersAttached = false;
+  private rebuildTimer: ReturnType<typeof setTimeout> | null = null;
+  private contextRebuiltListeners = new Set<() => void>();
+
+  constructor() {
+    this.attachRouteChangeListeners();
+  }
+
+  public onContextRebuilt(listener: () => void): () => void {
+    this.contextRebuiltListeners.add(listener);
+    return () => {
+      this.contextRebuiltListeners.delete(listener);
+    };
+  }
+
+  public getAudioContext(): AudioContext | null {
+    return this.getReadyContext();
+  }
+
+  public getVoiceBus(): GainNode | null {
+    this.getReadyContext();
+    return this.voiceBus;
+  }
+
+  public setSfxDucked(ducked: boolean): void {
+    if (this.sfxDucked === ducked) return;
+    this.sfxDucked = ducked;
+    this.updateMasterGain();
+  }
+
+  public setHdmiKeepAlive(enabled: boolean): void {
+    this.hdmiKeepAlive = enabled;
+    if (!enabled) {
+      this.stopKeepAlive();
+    } else if (this.ctx && this.ctx.state === 'running') {
+      this.ensureKeepAlive();
+    }
+  }
+
+  public getHdmiKeepAlive(): boolean {
+    return this.hdmiKeepAlive;
+  }
+
+  public getDiagnosticsState(): { contextState: string; sampleRate: number; hdmiKeepAlive: boolean } {
+    return {
+      contextState: this.ctx?.state ?? 'uninitialized',
+      sampleRate: this.ctx?.sampleRate ?? 0,
+      hdmiKeepAlive: this.hdmiKeepAlive,
+    };
+  }
+
+  public async rebuildContext(_reason = 'manual'): Promise<void> {
+    if (this.rebuildTimer !== null) {
+      clearTimeout(this.rebuildTimer);
+      this.rebuildTimer = null;
+    }
+
+    const prevCtx = this.ctx;
+    this.stopKeepAlive();
+    this.stopCageNodes();
+    this.stopBgmLoop();
+
+    this.ctx = null;
+    this.sfxBus = null;
+    this.voiceBus = null;
+    this.bgmBus = null;
+    this.bgmDuckGain = null;
+    this.limiter = null;
+    this.whiteNoiseBuffer = null;
+    this.pinkNoiseBuffer = null;
+
+    if (prevCtx && prevCtx.state !== 'closed') {
+      try {
+        await prevCtx.close();
+      } catch {
+        // Ignore close errors
+      }
+    }
+
+    for (const listener of this.contextRebuiltListeners) {
+      try {
+        listener();
+      } catch {
+        // Ignore listener errors
+      }
+    }
+
+    const fresh = this.ensureContext();
+    if (fresh) {
+      await this.resumeIfNeeded(fresh);
+      if (this.hdmiKeepAlive) {
+        this.ensureKeepAlive();
+      }
+      if (this.sfxEnabled && this.currentCageIntensity > 0.001) {
+        this.applyCageIntensity(this.currentCageIntensity);
+      }
+      if (this.bgmEnabled) {
+        this.startBgmLoop();
+      }
+    }
+  }
 
   /**
    * Lazily initializes and unlocks the Web Audio API context.
@@ -55,13 +168,9 @@ export class SoundSynthesizer {
     const ctx = this.ensureContext();
     if (!ctx) return;
 
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {
-        // Autoplay restriction may still apply until a trusted user gesture
-      });
-    }
+    void this.resumeIfNeeded(ctx);
 
-    // Play a 1-sample silent buffer to reliably unlock iOS / Safari audio pipelines
+    // Play a 1-sample silent buffer to reliably unlock Safari/WKWebView audio pipelines
     try {
       const silent = ctx.createBuffer(1, 1, ctx.sampleRate);
       const src = ctx.createBufferSource();
@@ -70,6 +179,10 @@ export class SoundSynthesizer {
       src.start(0);
     } catch {
       // Ignore if context is not yet running
+    }
+
+    if (this.hdmiKeepAlive) {
+      this.ensureKeepAlive();
     }
   }
 
@@ -86,6 +199,162 @@ export class SoundSynthesizer {
   public setVolume(volume: number): void {
     this.volume = clamp(Number.isFinite(volume) ? volume : 0.85, 0, 1);
     this.updateMasterGain();
+  }
+
+  public setBgmEnabled(enabled: boolean): void {
+    this.bgmEnabled = enabled;
+    if (enabled) {
+      this.getReadyContext();
+      this.startBgmLoop();
+    } else {
+      this.stopBgmLoop();
+    }
+    this.updateMasterGain();
+  }
+
+  public setBgmVolume(volume: number): void {
+    this.bgmVolume = clamp(Number.isFinite(volume) ? volume : 0.25, 0, 1);
+    this.updateMasterGain();
+  }
+
+  public setBgmDucked(ducked: boolean): void {
+    if (ducked) {
+      this.bgmDuckCount += 1;
+    } else {
+      this.bgmDuckCount = Math.max(0, this.bgmDuckCount - 1);
+    }
+    if (!this.ctx || !this.bgmDuckGain || this.ctx.state === 'closed') return;
+    const isDucked = this.bgmDuckCount > 0;
+    const target = isDucked ? 0.2 : 1.0;
+    const tc = isDucked ? 0.07 : 0.24;
+    this.bgmDuckGain.gain.setTargetAtTime(target, this.ctx.currentTime, tc);
+  }
+
+  public playSoundboard(effect: SoundboardEffect): void {
+    if (!this.sfxEnabled || this.volume <= 0.001) return;
+    const ctx = this.getReadyContext();
+    if (!ctx || !this.sfxBus) return;
+
+    switch (effect) {
+      case 'drumroll':
+        this.playDrumroll(2.2);
+        break;
+      case 'applause':
+        this.scheduleApplauseBurst(ctx, ctx.currentTime + 0.01, 2.6);
+        break;
+      case 'buzzer':
+        this.playFalseBingoBuzzer();
+        break;
+      case 'stinger':
+        this.playPrizeStinger();
+        break;
+      default:
+        break;
+    }
+  }
+
+  private playDrumroll(duration = 2.2): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.sfxBus || !this.whiteNoiseBuffer) return;
+
+    const now = ctx.currentTime;
+    const hits = 34;
+    for (let i = 0; i < hits; i += 1) {
+      const progress = i / hits;
+      // Slightly accelerate toward the end for suspense
+      const t = now + Math.pow(progress, 0.9) * (duration - 0.22);
+      const amp = 0.04 + progress * 0.14;
+
+      const src = ctx.createBufferSource();
+      src.buffer = this.whiteNoiseBuffer;
+      const bp = ctx.createBiquadFilter();
+      bp.type = 'bandpass';
+      bp.frequency.setValueAtTime(1400 + progress * 450, t);
+      bp.Q.setValueAtTime(1.8, t);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(amp, t + 0.004);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + 0.055);
+
+      src.connect(bp);
+      bp.connect(g);
+      g.connect(this.sfxBus);
+      src.start(t, (i * 0.07) % 1.2, 0.065);
+    }
+
+    // Soft cymbal accent at the end
+    const endT = now + duration - 0.15;
+    const cym = ctx.createBufferSource();
+    cym.buffer = this.whiteNoiseBuffer;
+    const hp = ctx.createBiquadFilter();
+    hp.type = 'highpass';
+    hp.frequency.setValueAtTime(4200, endT);
+    const cg = ctx.createGain();
+    cg.gain.setValueAtTime(0.0001, endT);
+    cg.gain.linearRampToValueAtTime(0.14, endT + 0.015);
+    cg.gain.exponentialRampToValueAtTime(0.0001, endT + 0.75);
+    cym.connect(hp);
+    hp.connect(cg);
+    cg.connect(this.sfxBus);
+    cym.start(endT, 0, 0.8);
+  }
+
+  private playFalseBingoBuzzer(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.sfxBus) return;
+
+    const now = ctx.currentTime;
+    const notes: readonly { start: number; freq: number; dur: number }[] = [
+      { start: 0, freq: 185, dur: 0.22 },
+      { start: 0.24, freq: 138.59, dur: 0.42 },
+    ];
+
+    for (const note of notes) {
+      const t = now + note.start;
+      const oscA = ctx.createOscillator();
+      const oscB = ctx.createOscillator();
+      oscA.type = 'sawtooth';
+      oscB.type = 'triangle';
+      oscA.frequency.setValueAtTime(note.freq, t);
+      oscB.frequency.setValueAtTime(note.freq * 1.015, t);
+      if (note.start > 0) {
+        oscA.frequency.exponentialRampToValueAtTime(note.freq * 0.88, t + note.dur);
+      }
+
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(680, t);
+
+      const g = ctx.createGain();
+      g.gain.setValueAtTime(0.0001, t);
+      g.gain.linearRampToValueAtTime(0.22, t + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0001, t + note.dur);
+
+      oscA.connect(lp);
+      oscB.connect(lp);
+      lp.connect(g);
+      g.connect(this.sfxBus);
+      oscA.start(t);
+      oscB.start(t);
+      oscA.stop(t + note.dur + 0.03);
+      oscB.stop(t + note.dur + 0.03);
+    }
+  }
+
+  private playPrizeStinger(): void {
+    const ctx = this.ctx;
+    if (!ctx || !this.sfxBus) return;
+    const now = ctx.currentTime;
+    const seq: readonly { at: number; freq: number; dur: number; pan: number }[] = [
+      { at: 0, freq: 523.25, dur: 0.28, pan: -0.25 },
+      { at: 0.11, freq: 659.25, dur: 0.28, pan: 0 },
+      { at: 0.22, freq: 783.99, dur: 0.34, pan: 0.25 },
+      { at: 0.34, freq: 1046.5, dur: 0.85, pan: 0 },
+    ];
+    for (const n of seq) {
+      this.scheduleBrassBellNote(ctx, now + n.at, n.freq, n.dur, 0.2, n.pan);
+    }
   }
 
   /**
@@ -122,14 +391,14 @@ export class SoundSynthesizer {
     this.lastClackTimeMs = nowMs;
 
     const ctx = this.getReadyContext();
-    if (!ctx || !this.masterGain || !this.whiteNoiseBuffer) return;
+    if (!ctx || !this.sfxBus || !this.whiteNoiseBuffer) return;
 
     const s = clamp(Number.isFinite(strength) ? strength : 0.7, 0.08, 1);
     const now = ctx.currentTime;
 
     // Slight random stereo placement inside the globe
     const panner = this.createPanner(ctx, (Math.random() - 0.5) * 0.65);
-    panner.connect(this.masterGain);
+    panner.connect(this.sfxBus);
 
     // Randomized resonant base frequency so consecutive clacks never sound robotic
     const baseFreq = 2150 + Math.random() * 880;
@@ -196,7 +465,7 @@ export class SoundSynthesizer {
   public playChuteDrop(): void {
     if (!this.sfxEnabled || this.volume <= 0.001) return;
     const ctx = this.getReadyContext();
-    if (!ctx || !this.masterGain || !this.whiteNoiseBuffer) return;
+    if (!ctx || !this.sfxBus || !this.whiteNoiseBuffer) return;
 
     const now = ctx.currentTime;
 
@@ -217,7 +486,7 @@ export class SoundSynthesizer {
 
     slideNoise.connect(slideFilter);
     slideFilter.connect(slideGain);
-    slideGain.connect(this.masterGain);
+    slideGain.connect(this.sfxBus);
     slideNoise.start(now, 0, 0.21);
 
     // Subtle metallic guide-rail ring during slide
@@ -232,7 +501,7 @@ export class SoundSynthesizer {
     railGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.18);
 
     railOsc.connect(railGain);
-    railGain.connect(this.masterGain);
+    railGain.connect(this.sfxBus);
     railOsc.start(now);
     railOsc.stop(now + 0.19);
 
@@ -247,7 +516,7 @@ export class SoundSynthesizer {
   public playRevealChime(letter: BingoLetter): void {
     if (!this.sfxEnabled || this.volume <= 0.001) return;
     const ctx = this.getReadyContext();
-    if (!ctx || !this.masterGain) return;
+    if (!ctx || !this.sfxBus) return;
 
     const now = ctx.currentTime;
     const chord = LETTER_CHIME_CHORDS[letter] ?? LETTER_CHIME_CHORDS.B;
@@ -257,7 +526,7 @@ export class SoundSynthesizer {
       const decay = 0.85 + idx * 0.08;
       const pan = -0.35 + (idx / Math.max(1, chord.length - 1)) * 0.7;
       const panner = this.createPanner(ctx, pan);
-      panner.connect(this.masterGain!);
+      panner.connect(this.sfxBus!);
 
       // Warm bell fundamental
       const fundOsc = ctx.createOscillator();
@@ -298,7 +567,7 @@ export class SoundSynthesizer {
   public playBingoFanfare(): void {
     if (!this.sfxEnabled || this.volume <= 0.001) return;
     const ctx = this.getReadyContext();
-    if (!ctx || !this.masterGain) return;
+    if (!ctx || !this.sfxBus) return;
 
     const now = ctx.currentTime;
 
@@ -333,7 +602,7 @@ export class SoundSynthesizer {
     sparkles.forEach((freq, i) => {
       const start = now + 0.42 + i * 0.065;
       const panner = this.createPanner(ctx, -0.5 + i * 0.25);
-      panner.connect(this.masterGain!);
+      panner.connect(this.sfxBus!);
 
       const osc = ctx.createOscillator();
       const gain = ctx.createGain();
@@ -360,7 +629,7 @@ export class SoundSynthesizer {
   public playClick(): void {
     if (!this.sfxEnabled || this.volume <= 0.001) return;
     const ctx = this.getReadyContext();
-    if (!ctx || !this.masterGain || !this.whiteNoiseBuffer) return;
+    if (!ctx || !this.sfxBus || !this.whiteNoiseBuffer) return;
 
     const now = ctx.currentTime;
 
@@ -375,7 +644,7 @@ export class SoundSynthesizer {
     oscGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.02);
 
     osc.connect(oscGain);
-    oscGain.connect(this.masterGain);
+    oscGain.connect(this.sfxBus);
     osc.start(now);
     osc.stop(now + 0.025);
 
@@ -393,7 +662,7 @@ export class SoundSynthesizer {
 
     noise.connect(filter);
     filter.connect(nGain);
-    nGain.connect(this.masterGain);
+    nGain.connect(this.sfxBus);
     noise.start(now, 0, 0.01);
   }
 
@@ -403,7 +672,7 @@ export class SoundSynthesizer {
   public playCountdownTick(): void {
     if (!this.sfxEnabled || this.volume <= 0.001) return;
     const ctx = this.getReadyContext();
-    if (!ctx || !this.masterGain) return;
+    if (!ctx || !this.sfxBus) return;
 
     const now = ctx.currentTime;
 
@@ -418,7 +687,7 @@ export class SoundSynthesizer {
     gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.036);
 
     osc.connect(gain);
-    gain.connect(this.masterGain);
+    gain.connect(this.sfxBus);
     osc.start(now);
     osc.stop(now + 0.042);
 
@@ -433,7 +702,7 @@ export class SoundSynthesizer {
     hiGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.016);
 
     hiOsc.connect(hiGain);
-    hiGain.connect(this.masterGain);
+    hiGain.connect(this.sfxBus);
     hiOsc.start(now);
     hiOsc.stop(now + 0.02);
   }
@@ -442,8 +711,43 @@ export class SoundSynthesizer {
   // Internal synthesis helpers
   // ---------------------------------------------------------------------------
 
+  private attachRouteChangeListeners(): void {
+    if (this.routeListenersAttached || typeof window === 'undefined') return;
+    this.routeListenersAttached = true;
+
+    const scheduleRebuild = () => {
+      if (!this.ctx) return;
+      if (this.rebuildTimer !== null) {
+        clearTimeout(this.rebuildTimer);
+      }
+      this.rebuildTimer = setTimeout(() => {
+        this.rebuildTimer = null;
+        void this.rebuildContext('route-change');
+      }, 350);
+    };
+
+    try {
+      navigator.mediaDevices?.addEventListener('devicechange', scheduleRebuild);
+    } catch {
+      // Ignore if mediaDevices is unavailable
+    }
+
+    window.addEventListener('bingo-audio-route-changed', scheduleRebuild);
+  }
+
+  private async resumeIfNeeded(ctx: AudioContext): Promise<void> {
+    const state = ctx.state as string;
+    if (state === 'suspended' || state === 'interrupted') {
+      try {
+        await ctx.resume();
+      } catch {
+        // Ignore autoplay restriction until user gesture
+      }
+    }
+  }
+
   private ensureContext(): AudioContext | null {
-    if (this.ctx) return this.ctx;
+    if (this.ctx && this.ctx.state !== 'closed') return this.ctx;
     if (typeof window === 'undefined') return null;
 
     const AudioCtx = window.AudioContext ?? (window as WebkitWindow).webkitAudioContext;
@@ -451,7 +755,10 @@ export class SoundSynthesizer {
 
     try {
       const ctx = new AudioCtx();
-      const masterGain = ctx.createGain();
+      const sfxBus = ctx.createGain();
+      const voiceBus = ctx.createGain();
+      const bgmBus = ctx.createGain();
+      const bgmDuckGain = ctx.createGain();
       const limiter = ctx.createDynamicsCompressor();
 
       limiter.threshold.setValueAtTime(-10, ctx.currentTime);
@@ -460,12 +767,33 @@ export class SoundSynthesizer {
       limiter.attack.setValueAtTime(0.003, ctx.currentTime);
       limiter.release.setValueAtTime(0.15, ctx.currentTime);
 
-      masterGain.gain.setValueAtTime(this.sfxEnabled ? this.volume : 0, ctx.currentTime);
-      masterGain.connect(limiter);
+      const sfxLevel = this.sfxEnabled ? this.volume * (this.sfxDucked ? 0.38 : 1) : 0;
+      const bgmLevel = this.bgmEnabled ? this.volume * this.bgmVolume * 0.28 : 0;
+      sfxBus.gain.setValueAtTime(sfxLevel, ctx.currentTime);
+      voiceBus.gain.setValueAtTime(this.volume, ctx.currentTime);
+      bgmBus.gain.setValueAtTime(bgmLevel, ctx.currentTime);
+      bgmDuckGain.gain.setValueAtTime(this.bgmDuckCount > 0 ? 0.2 : 1.0, ctx.currentTime);
+
+      sfxBus.connect(limiter);
+      voiceBus.connect(limiter);
+      bgmBus.connect(bgmDuckGain);
+      bgmDuckGain.connect(limiter);
       limiter.connect(ctx.destination);
 
+      ctx.onstatechange = () => {
+        const currentState = ctx.state as string;
+        if (currentState === 'interrupted' || currentState === 'suspended') {
+          void this.resumeIfNeeded(ctx);
+        } else if (currentState === 'running' && this.hdmiKeepAlive) {
+          this.ensureKeepAlive();
+        }
+      };
+
       this.ctx = ctx;
-      this.masterGain = masterGain;
+      this.sfxBus = sfxBus;
+      this.voiceBus = voiceBus;
+      this.bgmBus = bgmBus;
+      this.bgmDuckGain = bgmDuckGain;
       this.limiter = limiter;
       this.whiteNoiseBuffer = this.createWhiteNoiseBuffer(ctx, 2.0);
       this.pinkNoiseBuffer = this.createPinkNoiseBuffer(ctx, 2.5);
@@ -478,27 +806,162 @@ export class SoundSynthesizer {
   private getReadyContext(): AudioContext | null {
     const ctx = this.ensureContext();
     if (!ctx) return null;
-    if (ctx.state === 'suspended') {
-      void ctx.resume().catch(() => {});
+    const state = ctx.state as string;
+    if (state === 'suspended' || state === 'interrupted') {
+      void this.resumeIfNeeded(ctx);
+    }
+    if (this.hdmiKeepAlive && ctx.state === 'running') {
+      this.ensureKeepAlive();
     }
     return ctx;
   }
 
   private updateMasterGain(): void {
-    if (!this.ctx || !this.masterGain) return;
-    const target = this.sfxEnabled ? this.volume : 0;
-    this.masterGain.gain.setTargetAtTime(target, this.ctx.currentTime, 0.02);
+    if (!this.ctx || this.ctx.state === 'closed') return;
+    if (this.sfxBus) {
+      const targetSfx = this.sfxEnabled ? this.volume * (this.sfxDucked ? 0.38 : 1) : 0;
+      this.sfxBus.gain.setTargetAtTime(targetSfx, this.ctx.currentTime, 0.04);
+    }
+    if (this.voiceBus) {
+      this.voiceBus.gain.setTargetAtTime(this.volume, this.ctx.currentTime, 0.02);
+    }
+    if (this.bgmBus) {
+      const targetBgm = this.bgmEnabled ? this.volume * this.bgmVolume * 0.28 : 0;
+      this.bgmBus.gain.setTargetAtTime(targetBgm, this.ctx.currentTime, 0.08);
+    }
+  }
+
+  private startBgmLoop(): void {
+    if (this.bgmTimer !== null || typeof window === 'undefined') return;
+    this.scheduleNextBgmChord();
+    this.bgmTimer = setInterval(() => {
+      if (this.bgmEnabled) {
+        this.scheduleNextBgmChord();
+      }
+    }, 3200);
+  }
+
+  private stopBgmLoop(): void {
+    if (this.bgmTimer !== null) {
+      clearInterval(this.bgmTimer);
+      this.bgmTimer = null;
+    }
+  }
+
+  private scheduleNextBgmChord(): void {
+    if (!this.bgmEnabled || this.volume <= 0.001) return;
+    const ctx = this.getReadyContext();
+    if (!ctx || !this.bgmBus || ctx.state !== 'running') return;
+
+    const chords: readonly (readonly number[])[] = [
+      [130.81, 261.63, 329.63, 392.0, 493.88], // Cmaj7
+      [110.0, 220.0, 261.63, 329.63, 392.0],  // Am7
+      [87.31, 220.0, 261.63, 349.23, 440.0],  // Fmaj7
+      [98.0, 246.94, 293.66, 349.23, 440.0],  // G13
+    ];
+    const chord = chords[this.bgmStep % chords.length];
+    this.bgmStep += 1;
+
+    const now = ctx.currentTime;
+    const lp = ctx.createBiquadFilter();
+    lp.type = 'lowpass';
+    lp.frequency.setValueAtTime(920, now);
+    lp.connect(this.bgmBus);
+
+    for (let i = 0; i < chord.length; i += 1) {
+      const osc = ctx.createOscillator();
+      osc.type = i === 0 ? 'sine' : 'triangle';
+      osc.frequency.setValueAtTime(chord[i], now);
+
+      const g = ctx.createGain();
+      const peak = i === 0 ? 0.24 : 0.11;
+      g.gain.setValueAtTime(0.0001, now);
+      g.gain.linearRampToValueAtTime(peak, now + 0.55);
+      g.gain.setValueAtTime(peak * 0.82, now + 2.2);
+      g.gain.exponentialRampToValueAtTime(0.0001, now + 3.45);
+
+      osc.connect(g);
+      g.connect(lp);
+      osc.start(now + i * 0.045);
+      osc.stop(now + 3.5);
+    }
+  }
+
+  private ensureKeepAlive(): void {
+    if (!this.hdmiKeepAlive || this.keepAliveSource || !this.ctx || !this.whiteNoiseBuffer) return;
+    if (this.ctx.state === 'closed') return;
+
+    try {
+      const ctx = this.ctx;
+      const src = ctx.createBufferSource();
+      src.buffer = this.whiteNoiseBuffer;
+      src.loop = true;
+
+      // Low-pass sub-audible dither (~-75 dB) keeps HDMI LPCM clock active without audible hiss
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.setValueAtTime(120, ctx.currentTime);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.00018, ctx.currentTime);
+
+      src.connect(lp);
+      lp.connect(gain);
+      gain.connect(ctx.destination);
+      src.start(0);
+
+      this.keepAliveSource = src;
+      this.keepAliveGain = gain;
+    } catch {
+      // Ignore keep-alive setup error
+    }
+  }
+
+  private stopKeepAlive(): void {
+    if (this.keepAliveSource) {
+      try {
+        this.keepAliveSource.stop();
+      } catch {
+        // Ignore
+      }
+      try {
+        this.keepAliveSource.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.keepAliveSource = null;
+    }
+    if (this.keepAliveGain) {
+      try {
+        this.keepAliveGain.disconnect();
+      } catch {
+        // Ignore
+      }
+      this.keepAliveGain = null;
+    }
+  }
+
+  private stopCageNodes(): void {
+    if (!this.cageNodes) return;
+    const nodes = this.cageNodes;
+    this.cageNodes = null;
+    try { nodes.rattleNoise.stop(); } catch {}
+    try { nodes.rattleLfo.stop(); } catch {}
+    try { nodes.ringNoise.stop(); } catch {}
+    try { nodes.rumbleOscA.stop(); } catch {}
+    try { nodes.rumbleOscB.stop(); } catch {}
+    try { nodes.masterGain.disconnect(); } catch {}
   }
 
   private ensureCageNodes(): CageNodes | null {
     if (this.cageNodes) return this.cageNodes;
     const ctx = this.getReadyContext();
-    if (!ctx || !this.masterGain || !this.whiteNoiseBuffer) return null;
+    if (!ctx || !this.sfxBus || !this.whiteNoiseBuffer) return null;
 
     const now = ctx.currentTime;
     const cageMaster = ctx.createGain();
     cageMaster.gain.setValueAtTime(0, now);
-    cageMaster.connect(this.masterGain);
+    cageMaster.connect(this.sfxBus);
 
     // Layer 1: Rhythmic tumbling wire-cage noise bed
     const rattleNoise = ctx.createBufferSource();
@@ -614,7 +1077,7 @@ export class SoundSynthesizer {
     amplitude: number,
     pitchScale: number
   ): void {
-    if (!this.masterGain) return;
+    if (!this.sfxBus) return;
 
     // Low-mid physical thud
     const thudOsc = ctx.createOscillator();
@@ -628,7 +1091,7 @@ export class SoundSynthesizer {
     thudGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.09);
 
     thudOsc.connect(thudGain);
-    thudGain.connect(this.masterGain);
+    thudGain.connect(this.sfxBus);
     thudOsc.start(startTime);
     thudOsc.stop(startTime + 0.1);
 
@@ -644,7 +1107,7 @@ export class SoundSynthesizer {
     clickGain.gain.exponentialRampToValueAtTime(0.0001, startTime + 0.028);
 
     clickOsc.connect(clickGain);
-    clickGain.connect(this.masterGain);
+    clickGain.connect(this.sfxBus);
     clickOsc.start(startTime);
     clickOsc.stop(startTime + 0.032);
   }
@@ -657,10 +1120,10 @@ export class SoundSynthesizer {
     peakGain: number,
     pan: number
   ): void {
-    if (!this.masterGain) return;
+    if (!this.sfxBus) return;
 
     const panner = this.createPanner(ctx, pan);
-    panner.connect(this.masterGain);
+    panner.connect(this.sfxBus);
 
     // Warm filtered sawtooth for studio brass punch
     const brassOsc = ctx.createOscillator();
@@ -701,7 +1164,7 @@ export class SoundSynthesizer {
   }
 
   private scheduleApplauseBurst(ctx: AudioContext, startTime: number, duration: number): void {
-    if (!this.masterGain || !this.pinkNoiseBuffer) return;
+    if (!this.sfxBus || !this.pinkNoiseBuffer) return;
 
     const bands: readonly { freq: number; q: number; pan: number; modHz: number; gain: number }[] = [
       { freq: 950, q: 1.1, pan: -0.55, modHz: 13.5, gain: 0.14 },
@@ -744,7 +1207,7 @@ export class SoundSynthesizer {
       filter.connect(modGain);
       modGain.connect(envGain);
       envGain.connect(panner);
-      panner.connect(this.masterGain);
+      panner.connect(this.sfxBus);
 
       src.start(startTime, i * 0.45, duration + 0.05);
       lfo.start(startTime);

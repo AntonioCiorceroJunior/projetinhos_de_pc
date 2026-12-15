@@ -1,14 +1,14 @@
 import AVFoundation
 import Cocoa
+import CoreAudio
 import WebKit
 
-private let kProjectDir = Bundle.main.object(forInfoDictionaryKey: "BingoProjectDirectory") as? String
-    ?? (NSHomeDirectory() as NSString).appendingPathComponent("bingo-pro")
-private let kNodeBin = Bundle.main.object(forInfoDictionaryKey: "BingoNodePath") as? String ?? "/usr/local/bin/node"
-private let kTsxCli = kProjectDir + "/node_modules/tsx/dist/cli.mjs"
-private let kVenvPython = kProjectDir + "/.venv/bin/python3"
-private let kVoiceScript = kProjectDir + "/scripts/offline_voice_listener.py"
-private let kVoskModelDir = kProjectDir + "/models/vosk-model-small-pt-0.3"
+private let kProjectDir = "/Users/a.ciorcero/bingo-pro"
+private let kNodeBin = "/Users/a.ciorcero/.local/bin/node"
+private let kTsxCli = "/Users/a.ciorcero/bingo-pro/node_modules/tsx/dist/cli.mjs"
+private let kVenvPython = "/Users/a.ciorcero/bingo-pro/.venv/bin/python3"
+private let kVoiceScript = "/Users/a.ciorcero/bingo-pro/scripts/offline_voice_listener.py"
+private let kVoskModelDir = "/Users/a.ciorcero/bingo-pro/models/vosk-model-small-pt-0.3"
 private let kServerPort = 4173
 private let kBaseURL = "http://127.0.0.1:\(kServerPort)"
 private let kLogPath = (NSHomeDirectory() as NSString).appendingPathComponent("Library/Logs/bingo-pro.log")
@@ -46,11 +46,15 @@ final class NativeOfflineVoiceController {
     private var lastLevelEmitTime: TimeInterval = 0
     private var preRollBuffer: Data?
     private var wasPassingAudio = false
+    private var configChangeObserver: NSObjectProtocol?
+    var wakeWord: String = ""
 
     func start() {
         DispatchQueue.main.async { [weak self] in
             guard let self = self else { return }
-            if self.isRunning {
+            var alreadyRunning = false
+            self.audioQueue.sync { alreadyRunning = self.isRunning }
+            if alreadyRunning {
                 self.onStatus?("listening", "Ouvindo comandos offline em português...")
                 return
             }
@@ -86,6 +90,10 @@ final class NativeOfflineVoiceController {
     }
 
     func stop() {
+        if let obs = configChangeObserver {
+            NotificationCenter.default.removeObserver(obs)
+            configChangeObserver = nil
+        }
         audioQueue.sync {
             self.isRunning = false
             if let engine = self.audioEngine {
@@ -133,6 +141,9 @@ final class NativeOfflineVoiceController {
         var env = ProcessInfo.processInfo.environment
         env["VOSK_MODEL_PATH"] = kVoskModelDir
         env["PYTHONUNBUFFERED"] = "1"
+        if !wakeWord.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            env["VOSK_WAKE_WORD"] = wakeWord
+        }
         proc.environment = env
 
         let inPipe = Pipe()
@@ -144,13 +155,17 @@ final class NativeOfflineVoiceController {
         outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
             let chunk = handle.availableData
             guard !chunk.isEmpty, let self = self else { return }
-            self.handleVoskStdout(chunk)
+            self.audioQueue.async {
+                self.handleVoskStdout(chunk)
+            }
         }
 
         proc.terminationHandler = { [weak self] _ in
             DispatchQueue.main.async {
                 guard let self = self else { return }
-                if self.isRunning {
+                var running = false
+                self.audioQueue.sync { running = self.isRunning }
+                if running {
                     self.stop()
                     self.onStatus?("idle", "Reconhecimento de voz encerrado.")
                 }
@@ -291,6 +306,21 @@ final class NativeOfflineVoiceController {
         do {
             engine.prepare()
             try engine.start()
+            configChangeObserver = NotificationCenter.default.addObserver(
+                forName: .AVAudioEngineConfigurationChange,
+                object: engine,
+                queue: .main
+            ) { [weak self] _ in
+                guard let self = self else { return }
+                var running = false
+                self.audioQueue.sync { running = self.isRunning }
+                if running {
+                    self.stop()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                        self?.start()
+                    }
+                }
+            }
             onStatus?("listening", "Carregando voz offline (pt-BR)...")
         } catch {
             stop()
@@ -311,7 +341,10 @@ final class NativeOfflineVoiceController {
             }
 
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, self.isRunning else { return }
+                guard let self = self else { return }
+                var running = false
+                self.audioQueue.sync { running = self.isRunning }
+                guard running else { return }
                 switch type {
                 case "ready":
                     self.onStatus?("listening", "Ouvindo comandos offline em português (100% local)")
@@ -335,6 +368,261 @@ final class NativeOfflineVoiceController {
     }
 }
 
+// MARK: - CoreAudio Output Device Manager (HDMI Route Detection & Switching)
+
+final class CoreAudioOutputManager {
+    var onRouteChanged: (([[String: Any]]) -> Void)?
+
+    private var defaultDeviceListener: AudioObjectPropertyListenerBlock?
+    private var devicesListListener: AudioObjectPropertyListenerBlock?
+    private var screenObserver: NSObjectProtocol?
+    private var debounceWork: DispatchWorkItem?
+
+    func startObserving() {
+        let systemObject = AudioObjectID(kAudioObjectSystemObject)
+        let queue = DispatchQueue.main
+
+        var defaultAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let defaultBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleNotify()
+        }
+        defaultDeviceListener = defaultBlock
+        AudioObjectAddPropertyListenerBlock(systemObject, &defaultAddr, queue, defaultBlock)
+
+        var listAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let listBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.scheduleNotify()
+        }
+        devicesListListener = listBlock
+        AudioObjectAddPropertyListenerBlock(systemObject, &listAddr, queue, listBlock)
+
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.scheduleNotify()
+        }
+    }
+
+    func stopObserving() {
+        debounceWork?.cancel()
+        debounceWork = nil
+        let systemObject = AudioObjectID(kAudioObjectSystemObject)
+
+        if let block = defaultDeviceListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+            defaultDeviceListener = nil
+        }
+
+        if let block = devicesListListener {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(systemObject, &addr, DispatchQueue.main, block)
+            devicesListListener = nil
+        }
+
+        if let obs = screenObserver {
+            NotificationCenter.default.removeObserver(obs)
+            screenObserver = nil
+        }
+    }
+
+    private func scheduleNotify() {
+        debounceWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.onRouteChanged?(self.listOutputDevices())
+        }
+        debounceWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: work)
+    }
+
+    func defaultOutputDeviceID() -> AudioDeviceID {
+        var deviceID = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID)
+        return deviceID
+    }
+
+    func setDefaultOutputDevice(_ deviceID: AudioDeviceID) -> Bool {
+        var target = deviceID
+        let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectSetPropertyData(
+            AudioObjectID(kAudioObjectSystemObject),
+            &addr,
+            0,
+            nil,
+            size,
+            &target
+        )
+        if status == noErr {
+            var sysAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultSystemOutputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            _ = AudioObjectSetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject),
+                &sysAddr,
+                0,
+                nil,
+                size,
+                &target
+            )
+            return true
+        }
+        return false
+    }
+
+    func listOutputDevices() -> [[String: Any]] {
+        let defaultID = defaultOutputDeviceID()
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var dataSize: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+              dataSize > 0 else {
+            return []
+        }
+
+        let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+        var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize, &deviceIDs) == noErr else {
+            return []
+        }
+
+        var results: [[String: Any]] = []
+        for id in deviceIDs {
+            guard outputChannelCount(for: id) > 0 else { continue }
+            let name = stringProperty(for: id, selector: kAudioObjectPropertyName) ?? "Dispositivo \(id)"
+            let uid = stringProperty(for: id, selector: kAudioDevicePropertyDeviceUID) ?? "\(id)"
+            let transport = transportLabel(for: id)
+            let sampleRate = nominalSampleRate(for: id)
+            results.append([
+                "id": Int(id),
+                "uid": uid,
+                "name": name,
+                "transport": transport,
+                "isDefault": id == defaultID,
+                "sampleRate": Int(sampleRate.rounded()),
+            ])
+        }
+        return results
+    }
+
+    private func outputChannelCount(for deviceID: AudioDeviceID) -> Int {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyStreamConfiguration,
+            mScope: kAudioDevicePropertyScopeOutput,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+            return 0
+        }
+        let rawPtr = UnsafeMutableRawPointer.allocate(
+            byteCount: Int(size),
+            alignment: MemoryLayout<AudioBufferList>.alignment
+        )
+        defer { rawPtr.deallocate() }
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, rawPtr) == noErr else {
+            return 0
+        }
+        let bufferList = UnsafeMutableAudioBufferListPointer(rawPtr.assumingMemoryBound(to: AudioBufferList.self))
+        return bufferList.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    private func stringProperty(for deviceID: AudioDeviceID, selector: AudioObjectPropertySelector) -> String? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfStr: Unmanaged<CFString>?
+        var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &cfStr) == noErr,
+              let resolved = cfStr?.takeRetainedValue() else {
+            return nil
+        }
+        return resolved as String
+    }
+
+    private func transportLabel(for deviceID: AudioDeviceID) -> String {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyTransportType,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var transport: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transport) == noErr else {
+            return "unknown"
+        }
+        switch transport {
+        case kAudioDeviceTransportTypeHDMI:
+            return "hdmi"
+        case kAudioDeviceTransportTypeDisplayPort:
+            return "displayport"
+        case kAudioDeviceTransportTypeBuiltIn:
+            return "builtin"
+        case kAudioDeviceTransportTypeUSB:
+            return "usb"
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE:
+            return "bluetooth"
+        case kAudioDeviceTransportTypeAirPlay:
+            return "airplay"
+        case kAudioDeviceTransportTypeVirtual:
+            return "virtual"
+        default:
+            return "other"
+        }
+    }
+
+    private func nominalSampleRate(for deviceID: AudioDeviceID) -> Double {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &rate) == noErr else {
+            return 0
+        }
+        return rate
+    }
+}
+
 // MARK: - Window Controller
 
 final class BingoWindowController: NSObject, NSWindowDelegate, WKUIDelegate, WKNavigationDelegate, WKScriptMessageHandler, WKDownloadDelegate {
@@ -347,6 +635,9 @@ final class BingoWindowController: NSObject, NSWindowDelegate, WKUIDelegate, WKN
     var onStartVoice: (() -> Void)?
     var onStopVoice: (() -> Void)?
     var onSetNoiseGate: ((Float) -> Void)?
+    var onSetWakeWord: ((String) -> Void)?
+    var onGetAudioDevices: (() -> Void)?
+    var onSetAudioOutput: ((UInt32) -> Void)?
     private var pendingDownloadURL: URL?
 
     init(url: URL, title: String, isTV: Bool, configuration sharedConfig: WKWebViewConfiguration? = nil) {
@@ -359,11 +650,14 @@ final class BingoWindowController: NSObject, NSWindowDelegate, WKUIDelegate, WKN
 
         let contentController = config.userContentController
 
-        let screenFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 80, y: 80, width: 1400, height: 880)
+        let targetScreen: NSScreen? = isTV
+            ? (NSScreen.screens.first(where: { $0 != NSScreen.main }) ?? NSScreen.main)
+            : NSScreen.main
+        let screenFrame = targetScreen?.visibleFrame ?? NSRect(x: 80, y: 80, width: 1400, height: 880)
         let width = min(isTV ? 1440 : 1480, max(1080, screenFrame.width * 0.92))
         let height = min(isTV ? 900 : 920, max(700, screenFrame.height * 0.92))
-        let originX = screenFrame.origin.x + (screenFrame.width - width) / 2.0 + (isTV ? 36 : 0)
-        let originY = screenFrame.origin.y + (screenFrame.height - height) / 2.0 - (isTV ? 24 : 0)
+        let originX = screenFrame.origin.x + (screenFrame.width - width) / 2.0 + (isTV && NSScreen.screens.count == 1 ? 36 : 0)
+        let originY = screenFrame.origin.y + (screenFrame.height - height) / 2.0 - (isTV && NSScreen.screens.count == 1 ? 24 : 0)
 
         let styleMask: NSWindow.StyleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
         let win = NSWindow(
@@ -434,12 +728,18 @@ final class BingoWindowController: NSObject, NSWindowDelegate, WKUIDelegate, WKN
     }
 
     func dispatchNativeSpeechEvent(_ payload: [String: Any]) {
+        dispatchCustomEvent("bingo-native-speech", payload: payload)
+    }
+
+    func dispatchCustomEvent(_ eventName: String, payload: Any) {
         guard let data = try? JSONSerialization.data(withJSONObject: payload),
               let json = String(data: data, encoding: .utf8) else {
             return
         }
-        let js = "window.dispatchEvent(new CustomEvent('bingo-native-speech', { detail: \(json) }));"
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        let js = "window.dispatchEvent(new CustomEvent('\(eventName)', { detail: \(json) }));"
+        DispatchQueue.main.async { [weak self] in
+            self?.webView.evaluateJavaScript(js, completionHandler: nil)
+        }
     }
 
     // MARK: - NSWindowDelegate
@@ -501,6 +801,16 @@ final class BingoWindowController: NSObject, NSWindowDelegate, WKUIDelegate, WKN
                 onSetNoiseGate?(Float(min(0.5, max(0.0, value))))
             } else if let num = body["value"] as? NSNumber {
                 onSetNoiseGate?(Float(min(0.5, max(0.0, num.doubleValue))))
+            }
+        case "setWakeWord":
+            if let word = body["value"] as? String {
+                onSetWakeWord?(word)
+            }
+        case "getAudioDevices":
+            onGetAudioDevices?()
+        case "setAudioOutput":
+            if let idNum = body["deviceId"] as? NSNumber {
+                onSetAudioOutput?(idNum.uint32Value)
             }
         case "savePdf":
             if let base64 = body["base64"] as? String,
@@ -659,11 +969,23 @@ final class BingoProAppDelegate: NSObject, NSApplicationDelegate {
     private var mainWindowController: BingoWindowController?
     private var tvWindowController: BingoWindowController?
     private var managedServer: Process?
+    private var serverLogHandle: FileHandle?
+    private var liveActivityToken: NSObjectProtocol?
+    private let audioOutputManager = CoreAudioOutputManager()
     private let voiceController = NativeOfflineVoiceController()
     private var isQuitting = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
+        liveActivityToken = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Bingo Pro Live Event Broadcast & Audio"
+        )
+        audioOutputManager.onRouteChanged = { [weak self] devices in
+            self?.mainWindowController?.dispatchCustomEvent("bingo-audio-devices", payload: devices)
+            self?.mainWindowController?.dispatchCustomEvent("bingo-audio-route-changed", payload: ["devices": devices])
+        }
+        audioOutputManager.startObserving()
         setupMainMenu()
         setupStatusBarTray()
 
@@ -721,8 +1043,15 @@ final class BingoProAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         isQuitting = true
+        audioOutputManager.stopObserving()
         voiceController.stop()
         stopManagedServer()
+        if let token = liveActivityToken {
+            ProcessInfo.processInfo.endActivity(token)
+            liveActivityToken = nil
+        }
+        try? serverLogHandle?.close()
+        serverLogHandle = nil
     }
 
     // MARK: - Native Menu Bar
@@ -845,6 +1174,21 @@ final class BingoProAppDelegate: NSObject, NSApplicationDelegate {
         }
         ctrl.onSetNoiseGate = { [weak self] gate in
             self?.voiceController.noiseGate = gate
+        }
+        ctrl.onSetWakeWord = { [weak self] word in
+            self?.voiceController.wakeWord = word
+        }
+        ctrl.onGetAudioDevices = { [weak self] in
+            guard let self = self else { return }
+            let devices = self.audioOutputManager.listOutputDevices()
+            self.mainWindowController?.dispatchCustomEvent("bingo-audio-devices", payload: devices)
+        }
+        ctrl.onSetAudioOutput = { [weak self] deviceID in
+            guard let self = self else { return }
+            _ = self.audioOutputManager.setDefaultOutputDevice(AudioDeviceID(deviceID))
+            let devices = self.audioOutputManager.listOutputDevices()
+            self.mainWindowController?.dispatchCustomEvent("bingo-audio-devices", payload: devices)
+            self.mainWindowController?.dispatchCustomEvent("bingo-audio-route-changed", payload: ["devices": devices])
         }
         ctrl.onWindowClosed = { [weak self] closed in
             guard let self = self else { return }
@@ -971,6 +1315,7 @@ final class BingoProAppDelegate: NSObject, NSApplicationDelegate {
                 logHandle.seekToEndOfFile()
                 proc.standardOutput = logHandle
                 proc.standardError = logHandle
+                self.serverLogHandle = logHandle
             }
 
             do {

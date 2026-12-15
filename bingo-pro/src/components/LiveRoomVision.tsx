@@ -248,9 +248,9 @@ export const LiveRoomVision: React.FC<LiveRoomVisionProps> = ({
       } finally {
         if (abortRef.current === controller) {
           abortRef.current = null;
+          inFlightRef.current = false;
+          if (forceOllama) setAnalyzingOllama(false);
         }
-        inFlightRef.current = false;
-        if (forceOllama) setAnalyzingOllama(false);
       }
     },
     [handleVisionResponse]

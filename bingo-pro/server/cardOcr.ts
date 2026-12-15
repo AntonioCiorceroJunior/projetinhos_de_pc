@@ -118,7 +118,11 @@ export async function recognizeBingoCardFromBase64(imageBase64: string): Promise
   try {
     await fs.writeFile(tempFilePath, imageBuffer, { mode: 0o600 });
 
-    const [original] = await runVision(tempFilePath);
+    const variants = await runVision(tempFilePath);
+    if (!variants.length) {
+      return makeErrorResult('Nenhuma leitura obtida pela câmera.', startTime);
+    }
+    const [original] = variants;
     const evaluate = (variant: VisionVariant) => ({
       ...reconstructCard(variant.tokens, variant.aspectRatio),
       rawTokens: variant.tokens,
@@ -166,7 +170,8 @@ export async function recognizeBingoCardFromBase64(imageBase64: string): Promise
       engine: 'apple-vision-offline',
       elapsedMs: Math.round(performance.now() - startTime),
     };
-  } catch {
+  } catch (err) {
+    console.error('[card-ocr] Recognition failed:', err);
     return makeErrorResult('Não foi possível ler a imagem. Tente outra foto ou confira manualmente.', startTime);
   } finally {
     try {
